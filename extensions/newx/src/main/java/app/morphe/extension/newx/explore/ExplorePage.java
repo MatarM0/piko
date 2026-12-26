@@ -1,5 +1,8 @@
 package app.morphe.extension.newx.explore;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -21,6 +24,8 @@ public final class ExplorePage {
     private static final String DEFAULT_TAB_SETTING = "newx.explore.default_tab";
     private static final String HIDE_TABS_BAR_SETTING = "newx.explore.hide_tabs_bar";
 
+    private static final String OPEN_SEARCH_SETTING = "newx.explore.open_search_from_navigation_bar";
+
     private static final String STOCK_TAB = "default";
     private static final String BLANK_TAB = "blank";
     /** Kotlin's own description of the event for a tapped tab, as opposed to the back button. */
@@ -31,6 +36,9 @@ public final class ExplorePage {
     private static final String TIMELINE_ID_FIELD = ", timelineId=";
     private static final String TIMELINE_ID_END = ", segmentedTimelineId=";
 
+    /** The name of the Explore button in X's enum of navigation bar tabs. */
+    private static final String EXPLORE_TAB = "EXPLORE";
+
     private static final int MAX_TRACKED = 8;
     private static final List<WeakReference<Object>> REPOSITORIES = new ArrayList<>();
     private static final List<WeakReference<Object>> PAGES = new ArrayList<>();
@@ -38,13 +46,51 @@ public final class ExplorePage {
     /** Compose state that turns true, and so redraws a blank page, once the user taps a tab. */
     private static volatile Object tabTapped;
 
+    // Both are only used on the main thread.
+    private static WeakReference<Object> exploreComponent = new WeakReference<>(null);
+    private static boolean searchRequested;
+
     private ExplorePage() {
     }
 
-    /** Called with the tab repository just before the Explore component starts to load its tabs. */
-    public static void registerRepository(Object repository) {
+    /** Called while the Explore component is created, just before it starts to load its tabs. */
+    public static void registerComponent(Object component, Object repository) {
         track(REPOSITORIES, repository);
         tabTapped = createState(false);
+        exploreComponent = new WeakReference<>(component);
+        if (searchRequested) postOpenSearch();
+    }
+
+    /**
+     * Called before X handles a tap on a navigation bar button. X itself opens the search field when
+     * Explore is tapped while it is open, so this only covers the tap that switches to Explore.
+     */
+    public static void onNavigationTabClicked(Object navigation, Object tab) {
+        try {
+            searchRequested = false;
+            if (!(tab instanceof Enum<?> clicked) || !EXPLORE_TAB.equals(clicked.name())) return;
+            if (selectedTab(navigation) == tab) return;
+            if (!SettingsRegistry.getBooleanOrDefault(OPEN_SEARCH_SETTING, false)) return;
+            searchRequested = true;
+            postOpenSearch();
+        } catch (RuntimeException exception) {
+            NewXLogger.printException(() -> "Failed to handle the Explore button", exception);
+        }
+    }
+
+    /** Waits until X has switched to Explore, so that going back from the search returns there. */
+    private static void postOpenSearch() {
+        new Handler(Looper.getMainLooper()).post(() -> {
+            Object component = exploreComponent.get();
+            // Without a component X is still creating Explore, which posts this again.
+            if (!searchRequested || component == null) return;
+            searchRequested = false;
+            try {
+                openSearch(component);
+            } catch (RuntimeException exception) {
+                NewXLogger.printException(() -> "Failed to open the search field", exception);
+            }
+        });
     }
 
     /** Called with every event that the Explore screen sends to its component. */
@@ -61,6 +107,15 @@ public final class ExplorePage {
     /** Whether the tabbed page is X's Explore screen. The patch replaces the body. */
     public static boolean isExploreScreen(Object screen) {
         return false;
+    }
+
+    /** The navigation bar tab that is open. The patch replaces the body. */
+    public static Object selectedTab(Object navigation) {
+        return null;
+    }
+
+    /** Does what a tap on Explore's search bar does. The patch replaces the body. */
+    public static void openSearch(Object component) {
     }
 
     /** Creates a Compose {@code MutableState}. The patch replaces the body. */

@@ -31,6 +31,7 @@ import app.crimera.patches.settings.singleChoice
 import app.crimera.patches.settings.toggle
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
+import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.checkCast
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.fieldAccess
@@ -41,6 +42,7 @@ import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.classDefByOrNull
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.string
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.p0Register
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
@@ -49,6 +51,7 @@ import app.morphe.patcher.util.registersUsed
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22b
+import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
@@ -69,6 +72,9 @@ private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
 private const val FUNCTION1_DESCRIPTOR = "Lkotlin/jvm/functions/Function1;"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val LIST_DESCRIPTOR = "Ljava/util/List;"
+
+/** Most instructions between creating a function reference and naming its target. */
+private const val NEW_REFERENCE_DISTANCE = 10
 
 private val STATIC_INVOKES = listOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)
 
@@ -126,6 +132,42 @@ private class TabbedScreenFingerprint(
         },
     )
 
+/** The event for a tap on Explore's search bar. */
+private object OpenSearchEventFingerprint : Fingerprint(
+    definingClass = EXPLORE_SCOPE,
+    name = "toString",
+    returnType = STRING_DESCRIPTOR,
+    filters = listOf(string("OpenSearchQuery")),
+)
+
+/** The navigation bar, which refers to its click handler through a Kotlin function reference. */
+private object NavigationBarFingerprint : Fingerprint(
+    definingClass = "Lcom/x/main/",
+    filters =
+        listOf(
+            opcode(Opcode.NEW_INSTANCE),
+            string("onTabClicked", location = MatchAfterWithin(NEW_REFERENCE_DISTANCE)),
+            string(
+                "onTabClicked(Lcom/x/navigation/MainLandingArgs\$TabType;Lkotlin/jvm/functions/Function0;)V",
+                location = MatchAfterWithin(NEW_REFERENCE_DISTANCE),
+            ),
+        ),
+)
+
+/** The function reference's call to the click handler. X merges unrelated references into one class. */
+private class NavigationTabClickFingerprint(referenceType: String) : Fingerprint(
+    definingClass = referenceType,
+    name = "invoke",
+    filters =
+        listOf(
+            methodCall(
+                definingClass = "Lcom/x/main/",
+                parameters = listOf("Lcom/x/navigation/", "Lkotlin/jvm/functions/Function0;"),
+                returnType = "V",
+            ),
+        ),
+)
+
 /** Compose's `mutableStateOf(value)`. */
 private object MutableStateFactoryFingerprint : Fingerprint(
     definingClass = COMPOSE_RUNTIME_SCOPE,
@@ -148,7 +190,8 @@ private class TabsBarPaddingFingerprint(padding: FieldReference) : Fingerprint(
 val newXCustomizeExplorePagePatch =
     patch(
         name = "NewX: Customize Explore page",
-        description = "Lets you choose the tab that search (Explore) opens on, or a blank page, and hide its tabs bar.",
+        description = "Lets you choose the tab that search (Explore) opens on, or a blank page, hide its tabs bar, " +
+            "and start a search from the navigation bar.",
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
@@ -190,6 +233,16 @@ val newXCustomizeExplorePagePatch =
                         defaultValue = false,
                         rebootApp = true,
                     )
+                    toggle(
+                        id = "newx.explore.open_search_from_navigation_bar",
+                        strings =
+                            settingStrings(
+                                "piko_newx_explore_open_search_title",
+                                summary = "piko_newx_explore_open_search_summary",
+                            ),
+                        order = 300,
+                        defaultValue = false,
+                    )
                 }
             }
         }
@@ -218,9 +271,12 @@ val newXCustomizeExplorePagePatch =
             hookInitialTab(repositoryField, initialTabField)
 
             // The tab loader can run inside the factory, so the repository has to be known before it.
+            // The component itself can only be passed on once its super constructor has run.
+            exploreComponent.method.requireInitializedBefore(createTabbedPage.index)
             exploreComponent.method.insertHook(createTabbedPage.index, relocateBranchTargets = true) {
                 invokeStatic(
-                    explorePageMethod("registerRepository($OBJECT_DESCRIPTOR)V"),
+                    explorePageMethod("registerComponent($OBJECT_DESCRIPTOR$OBJECT_DESCRIPTOR)V"),
+                    exploreComponent.method.p0Register,
                     createTabbedPage.instruction.registersUsed[repositoryIndex],
                 )
             }
@@ -239,6 +295,8 @@ val newXCustomizeExplorePagePatch =
                     declaredParameterRegister(onEvent, 0),
                 )
             }
+
+            hookNavigationBar(exploreComponent.originalClassDef)
 
             // The tabs bar and the page below it.
             val tabsBar = matchOne("NewX tabbed page tabs bar", TabsBarFingerprint).method
@@ -271,6 +329,68 @@ val newXCustomizeExplorePagePatch =
             }
         }
     }
+
+private fun hookNavigationBar(exploreComponent: ClassDef) {
+    val referenceType =
+        matchOne("NewX navigation bar", NavigationBarFingerprint)
+            .instructionMatches.first().instruction.getReference<TypeReference>()!!.type
+    val click = matchOne("NewX navigation bar click", NavigationTabClickFingerprint(referenceType))
+    val clickCall = click.instructionMatches.single()
+    val handler = clickCall.instruction.getReference<MethodReference>()!!
+    val tabType = handler.parameterTypes[0].toString()
+    val (navigation, tab) = clickCall.instruction.registersUsed
+
+    click.method.insertHook(clickCall.index, relocateBranchTargets = true) {
+        invokeStatic(
+            explorePageMethod("onNavigationTabClicked($OBJECT_DESCRIPTOR$OBJECT_DESCRIPTOR)V"),
+            navigation,
+            tab,
+        )
+    }
+
+    val navigationClass = classDefBy(handler.definingClass)
+    val selectedTab =
+        requireExactlyOne(
+            "NewX selected navigation bar tab",
+            navigationClass.methods.filter {
+                !it.isStatic() && it.parameterTypes.isEmpty() && it.returnType == tabType
+            },
+        )
+
+    val searchEvent = matchOne("NewX open search event", OpenSearchEventFingerprint).originalClassDef
+    val searchEventInstance =
+        requireExactlyOne(
+            "NewX open search event instance",
+            searchEvent.fields.filter { AccessFlags.STATIC.isSet(it.accessFlags) && it.type == searchEvent.type },
+        )
+    val searchEventTypes = searchEvent.interfaces + searchEvent.type + listOfNotNull(searchEvent.superclass)
+    val eventHandler =
+        requireExactlyOne(
+            "NewX Explore top bar event handler",
+            exploreComponent.methods.filter { method ->
+                val parameter = method.parameterTypes.singleOrNull()?.toString()
+                !method.isStatic() && method.returnType == "V" &&
+                    parameter?.startsWith(EXPLORE_SCOPE) == true && parameter in searchEventTypes
+            },
+        )
+
+    mutableClassDefBy(EXPLORE_PAGE_DESCRIPTOR).apply {
+        replaceBridge("selectedTab", OBJECT_DESCRIPTOR, OBJECT_DESCRIPTOR) { bridge ->
+            val register = bridge.p0Register
+            checkCast(register, navigationClass.type)
+            invoke(navigationClass.instanceInvoke(), selectedTab, listOf(register))
+            moveResult(register, tabType)
+            returnObject(register)
+        }
+        replaceBridge("openSearch", OBJECT_DESCRIPTOR, "V", minLocals = 1) { bridge ->
+            val component = bridge.p0Register
+            checkCast(component, exploreComponent.type)
+            sget(0, searchEventInstance)
+            invokeVirtual(eventHandler, component, 0)
+            returnVoid()
+        }
+    }
+}
 
 private fun hookInitialTab(
     repositoryField: FieldReference,
@@ -416,8 +536,7 @@ private fun hookSelectedTabClick(tabsBar: MutableMethod) {
 
 private fun MutableClass.patchStateBridges(createState: Method) {
     val stateType = createState.returnType
-    val isInterface = AccessFlags.INTERFACE.isSet(classDefBy(stateType).accessFlags)
-    val invokeState = if (isInterface) Opcode.INVOKE_INTERFACE else Opcode.INVOKE_VIRTUAL
+    val invokeState = classDefBy(stateType).instanceInvoke()
 
     replaceBridge("createState", OBJECT_DESCRIPTOR, OBJECT_DESCRIPTOR) { bridge ->
         val value = bridge.p0Register
@@ -460,6 +579,21 @@ private fun matchOne(
 ) = requireExactlyOne(label, fingerprint.scopedMatchAll()) { it.originalMethod.toString() }
 
 private fun explorePageMethod(signature: String) = methodReference("$EXPLORE_PAGE_DESCRIPTOR->$signature")
+
+private fun ClassDef.instanceInvoke() =
+    if (AccessFlags.INTERFACE.isSet(accessFlags)) Opcode.INVOKE_INTERFACE else Opcode.INVOKE_VIRTUAL
+
+private fun MutableMethod.requireInitializedBefore(index: Int) {
+    val superConstructor =
+        instructions.indexOfFirst {
+            it.opcode == Opcode.INVOKE_DIRECT &&
+                it.getReference<MethodReference>()?.name == "<init>" &&
+                it.registersUsed.firstOrNull() == p0Register
+        }
+    if (superConstructor !in 0 until index) {
+        throw PatchException("NewX super constructor call not found before index $index in $this")
+    }
+}
 
 private fun Method.isStatic() = AccessFlags.STATIC.isSet(accessFlags)
 
