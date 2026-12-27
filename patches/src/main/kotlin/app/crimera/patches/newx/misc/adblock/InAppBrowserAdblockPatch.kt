@@ -19,6 +19,8 @@ import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceFile
+import app.morphe.util.inputStreamFromBundledResource
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
@@ -75,6 +77,7 @@ val inAppBrowserAdblockPatch =
         }
 
         execute {
+            copyAdblockResources()
             wrapWebViewClient()
             registerInAppBrowserMenuRow(
                 InAppBrowserMenuRow(
@@ -87,6 +90,18 @@ val inAppBrowserAdblockPatch =
             )
         }
     }
+
+/** The extension reads uBlock Origin's scriptlets and stand-in files from this asset. */
+private fun copyAdblockResources() {
+    val resources =
+        inputStreamFromBundledResource("newx/adblock", "resources.json")
+            ?: throw PatchException("Missing resources of the NewX in-app browser ad blocker")
+    resources.use { input ->
+        val asset = resourceFile("assets/piko/adblock_resources.json", copy = false)
+        asset.parentFile.mkdirs()
+        asset.outputStream().use { input.copyTo(it) }
+    }
+}
 
 private fun wrapWebViewClient() {
     val match =

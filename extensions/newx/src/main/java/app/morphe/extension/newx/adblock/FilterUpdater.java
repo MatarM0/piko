@@ -120,11 +120,16 @@ final class FilterUpdater {
     }
 
     private FilterEngine build() throws IOException {
+        // Pages need these together with the filters, and reading them takes a moment.
+        AdblockResources.shared();
         FilterEngine.Builder builder = new FilterEngine.Builder();
         List<File> files = new ArrayList<>();
+        Set<File> trustedFiles = new HashSet<>();
         for (FilterList list : settings.enabledLists()) {
             File file = fileOf(list);
-            if (file.isFile()) files.add(file);
+            if (!file.isFile()) continue;
+            files.add(file);
+            if (list.isTrusted()) trustedFiles.add(file);
         }
         String[] userFilters = settings.userFilters().split("\n");
         for (File file : files) {
@@ -138,11 +143,11 @@ final class FilterUpdater {
         for (File file : files) {
             try (BufferedReader reader = open(file)) {
                 for (String line = reader.readLine(); line != null; line = reader.readLine()) {
-                    builder.add(line);
+                    builder.add(line, trustedFiles.contains(file));
                 }
             }
         }
-        for (String line : userFilters) builder.add(line);
+        for (String line : userFilters) builder.add(line, false);
         return builder.build();
     }
 

@@ -35,8 +35,10 @@ final class NetworkFilter {
     long[] excludedTargets = NO_HOSTS;
     List<String> methods;
     List<String> excludedMethods;
-    /** MIME type of the empty replacement body, or null to fail the request. */
-    String emptyBodyType;
+    /** Name of the file that answers the request, or null to fail it. */
+    String standIn;
+    /** Whether {@link #standIn} only applies to requests that another filter blocks. */
+    boolean standInOnly;
 
     private String[] parts;
 

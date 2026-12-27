@@ -31,6 +31,11 @@ final class FilterList {
         this.urls = urls;
     }
 
+    /** uBlock Origin's own lists, the only ones it lets use every scriptlet. */
+    boolean isTrusted() {
+        return group == FilterListCatalog.Group.DEFAULT;
+    }
+
     boolean isCustom() {
         return group == FilterListCatalog.Group.CUSTOM;
     }
