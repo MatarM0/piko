@@ -28,16 +28,24 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import app.morphe.extension.newx.settings.NewXLogger;
+import app.morphe.extension.shared.Utils;
 
 /** Filters the requests and hides the ads of a page, and passes everything on to X's own client. */
 @SuppressWarnings("deprecation")
 final class AdblockWebViewClient extends WebViewClient {
     /** How long the first requests may wait for the stored lists to be compiled. */
     private static final long ENGINE_TIMEOUT_MILLIS = 3_000;
-    private static final Map<String, String> EMPTY_BODY_HEADERS = Map.of("Access-Control-Allow-Origin", "*");
+    /**
+     * How long a page may wait for its scriptlets, first to be read and then to be set by the main
+     * thread. Without them a site can notice the ad blocker, and only a cold start takes this long.
+     */
+    private static final long SCRIPTLETS_TIMEOUT_MILLIS = 10_000;
+    private static final Map<String, String> STAND_IN_HEADERS = Map.of("Access-Control-Allow-Origin", "*");
 
     /** Adopted style sheets are exempt from the page's content security policy. */
     private static final String IS_STYLED_SCRIPT =
@@ -55,6 +63,7 @@ final class AdblockWebViewClient extends WebViewClient {
     private final AdblockSettings settings = AdblockSettings.shared();
     private final FilterUpdater updater = FilterUpdater.shared();
     private final AtomicInteger blockedRequests = new AtomicInteger();
+    private final DocumentStartScripts documentStartScripts = new DocumentStartScripts();
     private volatile Page page = new Page("");
 
     /** The opened document, with the exceptions that filters grant it. */
@@ -95,6 +104,7 @@ final class AdblockWebViewClient extends WebViewClient {
             Uri uri = request.getUrl();
             if (request.isForMainFrame()) {
                 openPage(uri.toString());
+                prepareScriptlets(view, page);
             } else if (isActive()) {
                 FilterEngine.Decision decision = decide(uri.toString(), request);
                 if (decision.blocks()) {
@@ -109,7 +119,10 @@ final class AdblockWebViewClient extends WebViewClient {
     }
 
     private boolean isActive() {
-        String host = page.host;
+        return isActiveOn(page.host);
+    }
+
+    private boolean isActiveOn(String host) {
         return !host.isEmpty() && settings.isEnabled() && !settings.isSiteAllowed(host);
     }
 
@@ -132,15 +145,63 @@ final class AdblockWebViewClient extends WebViewClient {
     }
 
     private static WebResourceResponse blockedResponse(FilterEngine.Decision decision) {
-        ByteArrayInputStream empty = new ByteArrayInputStream(new byte[0]);
-        return decision.emptyBodyType == null
-                ? new WebResourceResponse("text/plain", "utf-8", 403, "Blocked", Map.of(), empty)
-                : new WebResourceResponse(decision.emptyBodyType, "utf-8", 200, "OK", EMPTY_BODY_HEADERS, empty);
+        AdblockResources.StandIn standIn = decision.standIn == null
+                ? null
+                : AdblockResources.shared().standIn(decision.standIn);
+        return standIn == null
+                ? new WebResourceResponse(
+                        "text/plain", "utf-8", 403, "Blocked", Map.of(), new ByteArrayInputStream(new byte[0]))
+                : new WebResourceResponse(
+                        standIn.type, "utf-8", 200, "OK", STAND_IN_HEADERS, new ByteArrayInputStream(standIn.body));
+    }
+
+    /** Called before the document arrives, so that the scriptlets run ahead of the page's scripts. */
+    private void prepareScriptlets(WebView view, Page opened) {
+        String script = isActive() ? scriptletsOf(opened, updater.awaitScriptlets(SCRIPTLETS_TIMEOUT_MILLIS)) : null;
+        CountDownLatch ready = new CountDownLatch(1);
+        Utils.runOnMainThread(() -> {
+            documentStartScripts.set(view, opened.host, script);
+            ready.countDown();
+        });
+        try {
+            if (!ready.await(SCRIPTLETS_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
+                NewXLogger.printInfo(() -> "Scriptlets were not set in time");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Nullable
+    private static String scriptletsOf(Page opened, @Nullable FilterEngine engine) {
+        if (engine == null || (opened.flags(engine) & FilterEngine.PAGE_ALLOWED) != 0) return null;
+        return AdblockResources.shared().script(opened.host, engine.scriptlets(opened.host));
+    }
+
+    /** Leaves nothing behind in the web view, which X uses again elsewhere. */
+    void release() {
+        documentStartScripts.release();
     }
 
     private void openPage(String url) {
         page = new Page(url);
         blockedRequests.set(0);
+    }
+
+    /**
+     * For pages whose scriptlets were not set in time, and WebViews without document start scripts.
+     * Does nothing in documents where they ran already.
+     */
+    private void runLateScriptlets(WebView view, String url) {
+        try {
+            if (url == null || !url.startsWith("http")) return;
+            Page opened = new Page(url);
+            if (!isActiveOn(opened.host)) return;
+            String script = scriptletsOf(opened, updater.scriptletsOrNull());
+            if (script != null) view.evaluateJavascript(script, null);
+        } catch (RuntimeException exception) {
+            NewXLogger.printException(() -> "Failed to run scriptlets", exception);
+        }
     }
 
     /** Runs on every page event because the document may not exist yet at the earlier ones. */
@@ -172,6 +233,7 @@ final class AdblockWebViewClient extends WebViewClient {
     @Override
     public void onPageStarted(WebView view, String url, Bitmap favicon) {
         delegate.onPageStarted(view, url, favicon);
+        runLateScriptlets(view, url);
         hideAds(view, url);
     }
 
@@ -197,7 +259,22 @@ final class AdblockWebViewClient extends WebViewClient {
 
     @Override
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-        return delegate.shouldOverrideUrlLoading(view, request);
+        if (delegate.shouldOverrideUrlLoading(view, request)) return true;
+        try {
+            // Redirects are announced here and not to shouldInterceptRequest.
+            String url = request.getUrl().toString();
+            if (request.isForMainFrame() && url.startsWith("http")) {
+                Page opened = new Page(url);
+                documentStartScripts.set(
+                        view,
+                        opened.host,
+                        isActiveOn(opened.host) ? scriptletsOf(opened, updater.scriptletsOrNull()) : null
+                );
+            }
+        } catch (RuntimeException exception) {
+            NewXLogger.printException(() -> "Failed to prepare scriptlets", exception);
+        }
+        return false;
     }
 
     @Override

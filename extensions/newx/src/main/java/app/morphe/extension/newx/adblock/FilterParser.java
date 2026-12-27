@@ -29,6 +29,8 @@ final class FilterParser {
             "[-ext-",
     };
     private static final int MIN_SUBSTRING_PATTERN = 3;
+    /** Puts the stand-ins of {@code $important} filters above all others. */
+    private static final int IMPORTANT_PRIORITY = 10_000_000;
 
     private final FilterEngine.Builder engine;
 
@@ -60,23 +62,27 @@ final class FilterParser {
         return pattern + '$' + String.join(",", sorted);
     }
 
-    void parse(String rawLine) {
+    void parse(String rawLine, boolean trusted) {
         String line = rawLine.trim();
         if (line.isEmpty() || line.charAt(0) == '!' || line.charAt(0) == '[' && line.endsWith("]")) return;
-        if (parseCosmetic(line)) return;
+        if (parseCosmetic(line, trusted)) return;
         if (line.charAt(0) == '#') return;
         parseNetwork(line);
     }
 
     // region cosmetic filters
 
-    private boolean parseCosmetic(String line) {
+    private boolean parseCosmetic(String line, boolean trusted) {
         int hash = line.indexOf('#');
         while (hash >= 0) {
             int end = hash + 1;
             while (end < line.length() && end - hash <= 4 && "@?$%".indexOf(line.charAt(end)) >= 0) end++;
             if (end < line.length() && line.charAt(end) == '#') {
-                addCosmetic(line.substring(0, hash), line.substring(hash + 1, end), line.substring(end + 1).trim());
+                String domains = line.substring(0, hash);
+                String kind = line.substring(hash + 1, end);
+                String body = line.substring(end + 1).trim();
+                if (body.startsWith("+js(")) addScriptlet(domains, kind, body, trusted);
+                else addCosmetic(domains, kind, body);
                 return true;
             }
             hash = line.indexOf('#', hash + 1);
@@ -85,9 +91,9 @@ final class FilterParser {
     }
 
     private void addCosmetic(String domains, String kind, String body) {
-        // "$" and "%" introduce AdGuard CSS and script injection, "^" and "+js" need the raw page.
+        // "$" and "%" introduce AdGuard CSS and script injection, "^" needs the raw page.
         if (kind.indexOf('$') >= 0 || kind.indexOf('%') >= 0) return;
-        if (body.isEmpty() || body.charAt(0) == '^' || body.startsWith("+js(")) return;
+        if (body.isEmpty() || body.charAt(0) == '^') return;
         boolean exception = kind.indexOf('@') >= 0;
 
         String selector = body;
@@ -119,6 +125,38 @@ final class FilterParser {
             engine.addSpecificCosmetic(domain, rule, exception != negated);
         }
         if (!included && !exception) engine.addGenericCosmetic(rule);
+    }
+
+    /** A quick check that leaves out most other lines. */
+    static boolean isScriptlet(String line) {
+        return line.contains("#+js(");
+    }
+
+    private void addScriptlet(String domains, String kind, String body, boolean trusted) {
+        boolean exception = kind.equals("@");
+        if (!exception && !kind.isEmpty() || !body.endsWith(")")) return;
+        ScriptletFilter filter = new ScriptletFilter(
+                ScriptletFilter.parseCall(body.substring(4, body.length() - 1)), exception, trusted);
+        if (filter.call.isEmpty() && !exception) return;
+        if (domains.isEmpty()) {
+            // As in uBlock Origin, only exceptions may apply to every site.
+            if (exception) engine.addScriptlet(FilterEngine.ANY_SITE, filter);
+            return;
+        }
+        // A regular expression can contain commas.
+        if (domains.charAt(0) == '/') return;
+        ScriptletFilter negatedFilter = null;
+        for (String entry : domains.split(",")) {
+            String domain = entry.trim().toLowerCase(Locale.ROOT);
+            // Paths and parent pages (">>") are not supported.
+            if (domain.isEmpty() || domain.indexOf('/') >= 0 || domain.indexOf('>') >= 0) continue;
+            if (domain.charAt(0) != '~') {
+                engine.addScriptlet(domain, filter);
+            } else if (!exception) {
+                if (negatedFilter == null) negatedFilter = new ScriptletFilter(filter.call, true, trusted);
+                engine.addScriptlet(domain.substring(1), negatedFilter);
+            }
+        }
     }
 
     /** Rejects procedural selectors and anything that could escape the rule it is written into. */
@@ -216,6 +254,11 @@ final class FilterParser {
                 || filter.excludedTargets.length > 0;
         if (!exception && !restricted && filter.regex == null && !filter.hostAnchor
                 && filter.pattern.replace("*", "").length() < MIN_SUBSTRING_PATTERN) return;
+        if (filter.standIn != null || filter.standInOnly) {
+            if (options.important) filter.standInPriority += IMPORTANT_PRIORITY;
+            engine.addStandIn(filter.prepare(), exception);
+            if (filter.standInOnly) return;
+        }
         engine.addNetworkFilter(filter.prepare(), exception, options.important);
     }
 
@@ -299,7 +342,7 @@ final class FilterParser {
         boolean isDefault(NetworkFilter filter) {
             return !hasType && filter.sources.length == 0 && filter.excludedSources.length == 0
                     && filter.targets.length == 0 && filter.excludedTargets.length == 0
-                    && filter.methods == null && filter.excludedMethods == null && filter.emptyBodyType == null;
+                    && filter.methods == null && filter.excludedMethods == null && filter.standIn == null;
         }
     }
 
@@ -405,10 +448,17 @@ final class FilterParser {
                 }
                 case "redirect", "rewrite" -> {
                     if (exception) return false;
-                    filter.emptyBodyType = emptyBodyType(value);
+                    setStandIn(filter, value);
                 }
-                case "empty" -> filter.emptyBodyType = "text/plain";
-                case "mp4" -> type = FilterRequest.MEDIA;
+                case "redirect-rule" -> {
+                    setStandIn(filter, value);
+                    filter.standInOnly = true;
+                }
+                case "empty" -> filter.standIn = "empty";
+                case "mp4" -> {
+                    type = FilterRequest.MEDIA;
+                    filter.standIn = "noop-1s.mp4";
+                }
                 case "reason", "" -> {
                 }
                 default -> {
@@ -450,17 +500,13 @@ final class FilterParser {
         return result;
     }
 
-    /** Neutral uBlock Origin resources are empty bodies; the others need real stand-in code. */
-    private static String emptyBodyType(String resource) {
-        int priority = resource.indexOf(':');
-        String name = priority < 0 ? resource : resource.substring(0, priority);
-        return switch (name) {
-            case "noopjs", "noop.js", "blank-js" -> "application/javascript";
-            case "noopcss", "noop.css", "blank-css" -> "text/css";
-            case "noopframe", "noop.html", "blank-html" -> "text/html";
-            case "nooptext", "noop.txt", "blank-text", "empty", "none" -> "text/plain";
-            default -> null;
-        };
+    /** Reads {@code redirect=name:priority}. An exception can leave out the name to match all. */
+    private static void setStandIn(NetworkFilter filter, String value) {
+        int priority = value.lastIndexOf(':');
+        boolean hasPriority = priority > 0 && value.substring(priority + 1).matches("-?\\d{1,6}");
+        String name = hasPriority ? value.substring(0, priority) : value;
+        if (!name.isEmpty()) filter.standIn = name;
+        if (hasPriority) filter.standInPriority = Integer.parseInt(value.substring(priority + 1));
     }
 
     // endregion

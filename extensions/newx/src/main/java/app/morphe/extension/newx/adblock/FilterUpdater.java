@@ -27,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import app.morphe.extension.newx.settings.NewXLogger;
 import app.morphe.extension.shared.Utils;
@@ -58,6 +59,8 @@ final class FilterUpdater {
     private final Object engineLock = new Object();
     private final Set<String> failedLists = new HashSet<>();
     private volatile FilterEngine engine;
+    /** Holds only the scriptlet filters, which are ready long before {@link #engine} at a cold start. */
+    private volatile FilterEngine scriptlets;
     private volatile long lastAutomaticAttempt;
 
     private FilterUpdater(AdblockSettings settings) {
@@ -78,11 +81,20 @@ final class FilterUpdater {
 
     /** The compiled filters, waiting up to {@code timeoutMillis} for the first build, or null. */
     FilterEngine awaitEngine(long timeoutMillis) {
-        FilterEngine current = engine;
+        return await(this::engineOrNull, timeoutMillis);
+    }
+
+    /** Like {@link #awaitEngine}, but only the scriptlet filters of the result are complete. */
+    FilterEngine awaitScriptlets(long timeoutMillis) {
+        return await(this::scriptletsOrNull, timeoutMillis);
+    }
+
+    private FilterEngine await(Supplier<FilterEngine> source, long timeoutMillis) {
+        FilterEngine current = source.get();
         if (current != null) return current;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         synchronized (engineLock) {
-            while (engine == null) {
+            while ((current = source.get()) == null) {
                 long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
                 if (remaining <= 0) return null;
                 try {
@@ -92,12 +104,17 @@ final class FilterUpdater {
                     return null;
                 }
             }
-            return engine;
+            return current;
         }
     }
 
     FilterEngine engineOrNull() {
         return engine;
+    }
+
+    FilterEngine scriptletsOrNull() {
+        FilterEngine current = engine;
+        return current != null ? current : scriptlets;
     }
 
     /** Recompiles in the background. Calls that arrive while a build waits are merged into it. */
@@ -109,6 +126,7 @@ final class FilterUpdater {
                 FilterEngine built = build();
                 synchronized (engineLock) {
                     engine = built;
+                    scriptlets = null;
                     engineLock.notifyAll();
                 }
                 NewXLogger.printInfo(() -> "Ad blocking filters ready: " + built.networkFilterCount()
@@ -120,13 +138,19 @@ final class FilterUpdater {
     }
 
     private FilterEngine build() throws IOException {
+        // Pages need these together with the filters, and reading them takes a moment.
+        AdblockResources.shared();
         FilterEngine.Builder builder = new FilterEngine.Builder();
         List<File> files = new ArrayList<>();
+        Set<File> trustedFiles = new HashSet<>();
         for (FilterList list : settings.enabledLists()) {
             File file = fileOf(list);
-            if (file.isFile()) files.add(file);
+            if (!file.isFile()) continue;
+            files.add(file);
+            if (list.isTrusted()) trustedFiles.add(file);
         }
         String[] userFilters = settings.userFilters().split("\n");
+        if (engine == null) publishScriptlets(files, trustedFiles, userFilters);
         for (File file : files) {
             try (BufferedReader reader = open(file)) {
                 for (String line = reader.readLine(); line != null; line = reader.readLine()) {
@@ -138,12 +162,33 @@ final class FilterUpdater {
         for (File file : files) {
             try (BufferedReader reader = open(file)) {
                 for (String line = reader.readLine(); line != null; line = reader.readLine()) {
-                    builder.add(line);
+                    builder.add(line, trustedFiles.contains(file));
                 }
             }
         }
-        for (String line : userFilters) builder.add(line);
+        for (String line : userFilters) builder.add(line, false);
         return builder.build();
+    }
+
+    /** Opened pages wait for these, so they do not wait for the other filters. */
+    private void publishScriptlets(List<File> files, Set<File> trustedFiles, String[] userFilters)
+            throws IOException {
+        FilterEngine.Builder builder = new FilterEngine.Builder();
+        for (File file : files) {
+            try (BufferedReader reader = open(file)) {
+                for (String line = reader.readLine(); line != null; line = reader.readLine()) {
+                    if (FilterParser.isScriptlet(line)) builder.add(line, trustedFiles.contains(file));
+                }
+            }
+        }
+        for (String line : userFilters) {
+            if (FilterParser.isScriptlet(line)) builder.add(line, false);
+        }
+        FilterEngine built = builder.build();
+        synchronized (engineLock) {
+            scriptlets = built;
+            engineLock.notifyAll();
+        }
     }
 
     private static BufferedReader open(File file) throws IOException {

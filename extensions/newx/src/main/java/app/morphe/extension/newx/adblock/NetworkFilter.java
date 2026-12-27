@@ -35,8 +35,12 @@ final class NetworkFilter {
     long[] excludedTargets = NO_HOSTS;
     List<String> methods;
     List<String> excludedMethods;
-    /** MIME type of the empty replacement body, or null to fail the request. */
-    String emptyBodyType;
+    /** Name of the file that answers a blocked request, or null to fail it. */
+    String standIn;
+    /** The matching filter with the highest one decides about the file. */
+    int standInPriority;
+    /** Whether the filter blocks nothing and only names the file for what others block. */
+    boolean standInOnly;
 
     private String[] parts;
 

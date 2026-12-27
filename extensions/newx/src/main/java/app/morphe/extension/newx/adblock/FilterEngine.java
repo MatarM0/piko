@@ -28,6 +28,10 @@ final class FilterEngine {
             "min", "static", "index", "assets", "cdn", "api"
     );
 
+    /** Stands for every site in filters that name none. */
+    static final String ANY_SITE = "*";
+    private static final long ANY_DOMAIN = Hosts.hash(ANY_SITE);
+
     enum Verdict { ALLOW, BLOCK }
 
     static final class Decision {
@@ -35,12 +39,12 @@ final class FilterEngine {
         static final Decision BLOCK = new Decision(Verdict.BLOCK, null);
 
         final Verdict verdict;
-        /** MIME type of the empty body to answer with, or null to fail the request. */
-        final String emptyBodyType;
+        /** Name of the file to answer with, or null to fail the request. */
+        final String standIn;
 
-        private Decision(Verdict verdict, String emptyBodyType) {
+        private Decision(Verdict verdict, String standIn) {
             this.verdict = verdict;
-            this.emptyBodyType = emptyBodyType;
+            this.standIn = standIn;
         }
 
         boolean blocks() {
@@ -60,6 +64,23 @@ final class FilterEngine {
                 for (long source : filter.sources) byKey.add(source ^ SOURCE_KEY_SALT, filter);
             } else {
                 unkeyed.add(filter);
+            }
+        }
+
+        /** All matches, where {@link #find} stops at the first. */
+        List<NetworkFilter> findAll(FilterRequest request, long[] tokens) {
+            Set<NetworkFilter> matches = new LinkedHashSet<>();
+            for (long token : tokens) findAllInBucket(token, request, matches);
+            for (long source : request.sourceHashes) findAllInBucket(source ^ SOURCE_KEY_SALT, request, matches);
+            for (NetworkFilter filter : unkeyed) {
+                if (filter.matches(request)) matches.add(filter);
+            }
+            return new ArrayList<>(matches);
+        }
+
+        private void findAllInBucket(long key, FilterRequest request, Set<NetworkFilter> matches) {
+            for (int index = byKey.first(key); byKey.holds(index, key); index++) {
+                if (byKey.valueAt(index).matches(request)) matches.add(byKey.valueAt(index));
             }
         }
 
@@ -124,12 +145,12 @@ final class FilterEngine {
             if (filter != null) disabled.add(filter);
         }
 
-        /** Second pass. */
-        void add(String line) {
+        /** Second pass. {@code trusted} lists may use the scriptlets that need trust. */
+        void add(String line, boolean trusted) {
             if (line.contains("badfilter") && FilterParser.disabledFilter(line) != null) return;
             if (!disabled.isEmpty() && line.indexOf('#') < 0
                     && disabled.contains(FilterParser.canonical(line.trim()))) return;
-            parser.parse(line);
+            parser.parse(line, trusted);
         }
 
         void addBlockedHost(String host, boolean thirdPartyOnly) {
@@ -138,6 +159,10 @@ final class FilterEngine {
 
         void addNetworkFilter(NetworkFilter filter, boolean exception, boolean important) {
             (exception ? engine.exceptions : important ? engine.importantBlocks : engine.blocks).add(filter);
+        }
+
+        void addStandIn(NetworkFilter filter, boolean exception) {
+            (exception ? engine.standInExceptions : engine.standIns).add(filter);
         }
 
         void addPageException(NetworkFilter filter, int flags) {
@@ -156,13 +181,20 @@ final class FilterEngine {
             engine.specificCosmetics.add(Hosts.hash(domain), new SpecificCosmetic(rule, exception));
         }
 
+        void addScriptlet(String domain, ScriptletFilter filter) {
+            engine.scriptlets.add(Hosts.hash(domain), filter);
+        }
+
         FilterEngine build() {
             engine.blockedHosts.freeze();
             engine.thirdPartyHosts.freeze();
             engine.blocks.byKey.freeze();
             engine.importantBlocks.byKey.freeze();
             engine.exceptions.byKey.freeze();
+            engine.standIns.byKey.freeze();
+            engine.standInExceptions.byKey.freeze();
             engine.specificCosmetics.freeze();
+            engine.scriptlets.freeze();
             genericCosmetics.removeAll(genericCosmeticExceptions);
             engine.genericCosmetics = genericCosmetics.toArray(new String[0]);
             engine.genericCosmeticExceptions = genericCosmeticExceptions;
@@ -175,8 +207,11 @@ final class FilterEngine {
     private final Index blocks = new Index();
     private final Index importantBlocks = new Index();
     private final Index exceptions = new Index();
+    private final Index standIns = new Index();
+    private final Index standInExceptions = new Index();
     private final List<PageException> pageExceptions = new ArrayList<>();
     private final HashIndex<SpecificCosmetic> specificCosmetics = new HashIndex<>();
+    private final HashIndex<ScriptletFilter> scriptlets = new HashIndex<>();
     private String[] genericCosmetics = new String[0];
     private Set<String> genericCosmeticExceptions = Set.of();
 
@@ -195,18 +230,27 @@ final class FilterEngine {
         if (request.host.isEmpty()) return Decision.ALLOW;
         long[] tokens = tokensOf(request.lowerUrl);
 
-        NetworkFilter important = importantBlocks.find(request, tokens);
-        if (important != null) return blocked(important);
+        if (importantBlocks.find(request, tokens) != null) return blocked(request, tokens);
 
-        NetworkFilter block = null;
         boolean blockedHost = blockedHosts.containsAny(request.hostHashes)
                 || request.thirdParty && thirdPartyHosts.containsAny(request.hostHashes);
-        if (!blockedHost) {
-            block = blocks.find(request, tokens);
-            if (block == null) return Decision.ALLOW;
-        }
+        if (!blockedHost && blocks.find(request, tokens) == null) return Decision.ALLOW;
         if (exceptions.find(request, tokens) != null) return Decision.ALLOW;
-        return block == null ? Decision.BLOCK : blocked(block);
+        return blocked(request, tokens);
+    }
+
+    /** The scriptlet filters for documents of this host, exceptions included. */
+    List<ScriptletFilter> scriptlets(String host) {
+        List<ScriptletFilter> found = new ArrayList<>();
+        for (long key : Hosts.coveringHashes(host)) {
+            for (int index = scriptlets.first(key); scriptlets.holds(index, key); index++) {
+                found.add(scriptlets.valueAt(index));
+            }
+        }
+        for (int index = scriptlets.first(ANY_DOMAIN); scriptlets.holds(index, ANY_DOMAIN); index++) {
+            found.add(scriptlets.valueAt(index));
+        }
+        return found;
     }
 
     /** The {@code PAGE_*} flags that exceptions grant to a page. */
@@ -255,10 +299,17 @@ final class FilterEngine {
         sheet.append('\n');
     }
 
-    private static Decision blocked(NetworkFilter filter) {
-        return filter.emptyBodyType == null
-                ? Decision.BLOCK
-                : new Decision(Verdict.BLOCK, filter.emptyBodyType);
+    /** Any filter may name the stand-in, whichever one blocks the request. */
+    private Decision blocked(FilterRequest request, long[] tokens) {
+        NetworkFilter best = null;
+        for (NetworkFilter filter : standIns.findAll(request, tokens)) {
+            if (best == null || filter.standInPriority > best.standInPriority) best = filter;
+        }
+        if (best == null || best.standIn == null) return Decision.BLOCK;
+        for (NetworkFilter exception : standInExceptions.findAll(request, tokens)) {
+            if (exception.standIn == null || exception.standIn.equals(best.standIn)) return Decision.BLOCK;
+        }
+        return new Decision(Verdict.BLOCK, best.standIn);
     }
 
     // region tokens

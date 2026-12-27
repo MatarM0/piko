@@ -55,6 +55,7 @@ public final class InAppBrowserAdblock {
             synchronized (BROWSERS) {
                 BROWSERS.removeIf(browser -> {
                     WebView other = browser.webView.get();
+                    if (other == webView) browser.client.release();
                     // X pools its web views, so the same one comes back for another link.
                     return other == null || other == webView;
                 });

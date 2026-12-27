@@ -2,6 +2,7 @@ package app.morphe.extension.newx.adblock;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -115,10 +116,43 @@ public class FilterEngineTest {
         assertEquals(0, engine.pageFlags("https://unrelated.org/"));
     }
 
+    @Test
+    public void redirectsNameTheFileThatAnswersTheRequest() {
+        FilterEngine engine = engine(
+                "||ads.net^$script,redirect=noop.js:10",
+                "||plain.net^",
+                "||plain.net/ima.js$script,redirect-rule=google-ima.js",
+                "||unblocked.net^$script,redirect-rule=noop.js",
+                "||cancelled.net^$script,redirect=noop.js",
+                "@@||cancelled.net^$script,redirect-rule=noop.js",
+                "||both.net^",
+                "||both.net^$script,redirect=noop.js",
+                "||both.net/gpt.js$script,redirect=gpt.js:5"
+        );
+
+        assertEquals("noop.js", standIn(engine, "https://ads.net/a.js"));
+        assertEquals("google-ima.js", standIn(engine, "https://plain.net/ima.js"));
+        assertNull(standIn(engine, "https://plain.net/other.js"));
+        assertFalse(blocks(engine, "https://unblocked.net/a.js", FilterRequest.SCRIPT));
+        assertTrue(blocks(engine, "https://cancelled.net/a.js", FilterRequest.SCRIPT));
+        assertNull(standIn(engine, "https://cancelled.net/a.js"));
+        // Another filter blocks this host first, and the higher priority wins.
+        assertEquals("noop.js", standIn(engine, "https://both.net/a.js"));
+        assertEquals("gpt.js", standIn(engine, "https://both.net/gpt.js"));
+    }
+
+    private static String standIn(FilterEngine engine, String url) {
+        return engine.decide(request(url, PAGE, FilterRequest.SCRIPT)).standIn;
+    }
+
     private static FilterEngine engine(String... lines) {
+        return engine(true, lines);
+    }
+
+    static FilterEngine engine(boolean trusted, String... lines) {
         FilterEngine.Builder builder = new FilterEngine.Builder();
         for (String line : lines) builder.collectDisabled(line);
-        for (String line : lines) builder.add(line);
+        for (String line : lines) builder.add(line, trusted);
         return builder.build();
     }
 
