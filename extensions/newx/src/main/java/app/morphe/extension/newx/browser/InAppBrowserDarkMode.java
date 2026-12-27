@@ -8,9 +8,12 @@ package app.morphe.extension.newx.browser;
 
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.MutableContextWrapper;
 import android.content.res.Resources;
 import android.os.Build;
 import android.webkit.WebView;
+
+import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,33 +30,54 @@ import app.morphe.extension.shared.settings.BooleanSetting;
 /**
  * Dark mode for the pages of X's in-app browser.
  *
- * <p>A web view asks the theme of the context it was created with whether the app is dark. If so,
- * pages see {@code prefers-color-scheme: dark}, and pages without a dark design of their own are
- * darkened when algorithmic darkening is allowed. The browser therefore gets a context whose theme
- * follows the setting instead of X's theme.
+ * <p>A web view asks the theme of its context whether the app is dark. If so, pages see
+ * {@code prefers-color-scheme: dark}, and pages without a dark design of their own are darkened
+ * when algorithmic darkening is allowed. The browser therefore gets a context whose theme follows
+ * the setting instead of X's theme.
+ *
+ * <p>X takes the browser's web view from a pool that other screens use too, and creates each one
+ * with a {@link MutableContextWrapper}. The context is swapped there while the browser has the web
+ * view, and put back before it returns to the pool.
  */
 public final class InAppBrowserDarkMode {
     /** Keep in sync with the patch. */
     private static final String SETTING_ID = "newx.links.browser_dark_mode";
 
-    /** Only used on the main thread. X keeps web views in a pool, so there can be several. */
+    /** The web views that open browsers have now. Only used on the main thread. */
     private static final Set<WebView> WEB_VIEWS = Collections.newSetFromMap(new WeakHashMap<>());
 
     private InAppBrowserDarkMode() {
     }
 
-    /** Injection point: replaces the context that the browser's web view is created with. */
-    public static Context wrapContext(Context context) {
-        return new BrowserContext(context);
-    }
-
-    /** Injection point: called with each new web view of the browser. */
-    public static void onWebViewCreated(WebView webView) {
+    /** Injection point: a browser got this web view from the pool, or none. */
+    public static void onWebViewAcquired(@Nullable WebView webView) {
+        if (webView == null) return;
         try {
+            if (!(webView.getContext() instanceof MutableContextWrapper wrapper)) {
+                NewXLogger.printInfo(() -> "The in-app browser's web view has an unexpected context");
+                return;
+            }
+            if (!(wrapper.getBaseContext() instanceof BrowserContext)) {
+                wrapper.setBaseContext(new BrowserContext(wrapper.getBaseContext()));
+            }
             WEB_VIEWS.add(webView);
-            apply(webView);
+            apply(webView, isEnabled());
         } catch (Exception exception) {
             NewXLogger.printException(() -> "Failed to set the in-app browser's dark mode", exception);
+        }
+    }
+
+    /** Injection point: a browser is about to return this web view to the pool. */
+    public static void onWebViewReleased(WebView webView) {
+        try {
+            if (!WEB_VIEWS.remove(webView)) return;
+            MutableContextWrapper wrapper = (MutableContextWrapper) webView.getContext();
+            if (wrapper.getBaseContext() instanceof BrowserContext context) {
+                wrapper.setBaseContext(context.getBaseContext());
+            }
+            apply(webView, false);
+        } catch (Exception exception) {
+            NewXLogger.printException(() -> "Failed to reset the in-app browser's dark mode", exception);
         }
     }
 
@@ -77,15 +101,15 @@ public final class InAppBrowserDarkMode {
         try {
             if (!(SettingsRegistry.settingOrNull(SETTING_ID) instanceof BooleanSetting setting)) return;
             setting.save(!setting.get());
-            for (WebView webView : new ArrayList<>(WEB_VIEWS)) apply(webView);
+            for (WebView webView : new ArrayList<>(WEB_VIEWS)) apply(webView, setting.get());
         } catch (Exception exception) {
             NewXLogger.printException(() -> "Failed to switch the in-app browser's dark mode", exception);
         }
     }
 
-    private static void apply(WebView webView) {
+    private static void apply(WebView webView, boolean darken) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            webView.getSettings().setAlgorithmicDarkeningAllowed(isEnabled());
+            webView.getSettings().setAlgorithmicDarkeningAllowed(darken);
         }
         // Makes the web view read the theme again, so an open page changes without a reload.
         webView.dispatchConfigurationChanged(webView.getResources().getConfiguration());

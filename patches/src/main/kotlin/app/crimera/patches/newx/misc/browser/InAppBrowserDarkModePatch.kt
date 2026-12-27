@@ -22,27 +22,43 @@ import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
+import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 
+private const val IN_APP_BROWSER_SCOPE = "Lcom/x/linkpostdetail/"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val FUNCTION0_DESCRIPTOR = "Lkotlin/jvm/functions/Function0;"
 private const val CONTEXT_DESCRIPTOR = "Landroid/content/Context;"
 private const val WEB_VIEW_DESCRIPTOR = "Landroid/webkit/WebView;"
 
-private const val WRAP_CONTEXT_DESCRIPTOR =
-    "$IN_APP_BROWSER_DARK_MODE_DESCRIPTOR->wrapContext($CONTEXT_DESCRIPTOR)$CONTEXT_DESCRIPTOR"
-private const val ON_WEB_VIEW_CREATED_DESCRIPTOR =
-    "$IN_APP_BROWSER_DARK_MODE_DESCRIPTOR->onWebViewCreated($WEB_VIEW_DESCRIPTOR)V"
+private const val ON_WEB_VIEW_ACQUIRED_DESCRIPTOR =
+    "$IN_APP_BROWSER_DARK_MODE_DESCRIPTOR->onWebViewAcquired($WEB_VIEW_DESCRIPTOR)V"
+private const val ON_WEB_VIEW_RELEASED_DESCRIPTOR =
+    "$IN_APP_BROWSER_DARK_MODE_DESCRIPTOR->onWebViewReleased($WEB_VIEW_DESCRIPTOR)V"
 
-private object InAppBrowserWebViewConstructionFingerprint : Fingerprint(
-    definingClass = "Lcom/x/linkpostdetail/",
+/** The in-app browser, which X calls the link post detail, takes its web view from X's pool. */
+private object AcquireWebViewFingerprint : Fingerprint(
+    definingClass = IN_APP_BROWSER_SCOPE,
     filters =
         listOf(
             methodCall(
-                definingClass = WEB_VIEW_DESCRIPTOR,
-                name = "<init>",
-                parameters = listOf(CONTEXT_DESCRIPTOR),
-                returnType = "V",
+                parameters = listOf(CONTEXT_DESCRIPTOR, STRING_DESCRIPTOR),
+                returnType = WEB_VIEW_DESCRIPTOR,
+                opcodes = listOf(Opcode.INVOKE_INTERFACE),
+            ),
+        ),
+)
+
+/** The browser returns its web view to the pool when it closes. */
+private object ReleaseWebViewFingerprint : Fingerprint(
+    definingClass = IN_APP_BROWSER_SCOPE,
+    filters =
+        listOf(
+            methodCall(
+                parameters = listOf(WEB_VIEW_DESCRIPTOR, STRING_DESCRIPTOR),
+                returnType = "Z",
+                opcodes = listOf(Opcode.INVOKE_INTERFACE),
             ),
         ),
 )
@@ -76,7 +92,8 @@ val inAppBrowserDarkModePatch =
         }
 
         execute {
-            hookWebViewConstruction()
+            hookWebViewAcquisition()
+            hookWebViewRelease()
             registerInAppBrowserMenuRow(
                 InAppBrowserMenuRow(
                     label = "dark mode",
@@ -91,25 +108,34 @@ val inAppBrowserDarkModePatch =
         }
     }
 
-private fun hookWebViewConstruction() {
+private fun hookWebViewAcquisition() {
     val match =
-        requireExactlyOne(
-            label = "NewX in-app browser WebView construction",
-            candidates = InAppBrowserWebViewConstructionFingerprint.scopedMatchAll(),
+        requireExactlyOne("NewX in-app browser web view acquisition", AcquireWebViewFingerprint.scopedMatchAll())
+    val method = match.method
+    val resultIndex = match.instructionMatches.single().index + 1
+    val result = method.instructions[resultIndex]
+    if (result.opcode != Opcode.MOVE_RESULT_OBJECT) {
+        throw PatchException("NewX in-app browser does not use the web view it takes from the pool")
+    }
+
+    method.insertHook(index = resultIndex + 1) {
+        invokeStatic(
+            methodReference(ON_WEB_VIEW_ACQUIRED_DESCRIPTOR),
+            (result as OneRegisterInstruction).registerA,
         )
+    }
+}
+
+private fun hookWebViewRelease() {
+    val match =
+        requireExactlyOne("NewX in-app browser web view release", ReleaseWebViewFingerprint.scopedMatchAll())
     val method = match.method
     val callIndex = match.instructionMatches.single().index
     val call =
         method.instructions[callIndex] as? FiveRegisterInstruction
-            ?: throw PatchException("NewX in-app browser creates its WebView with an unsupported call")
-    val webView = call.registerC
-    val context = call.registerD
+            ?: throw PatchException("NewX in-app browser releases its web view with an unsupported call")
 
-    method.insertHook(index = callIndex + 1) {
-        invokeStatic(methodReference(ON_WEB_VIEW_CREATED_DESCRIPTOR), webView)
-    }
     method.insertHook(index = callIndex) {
-        invokeStatic(methodReference(WRAP_CONTEXT_DESCRIPTOR), context)
-        moveResult(context, CONTEXT_DESCRIPTOR)
+        invokeStatic(methodReference(ON_WEB_VIEW_RELEASED_DESCRIPTOR), call.registerD)
     }
 }
