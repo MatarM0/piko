@@ -15,19 +15,15 @@ import android.widget.LinearLayout;
 import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 
 import kotlin.jvm.functions.Function0;
-import kotlin.jvm.functions.Function1;
 
 import app.morphe.extension.crimera.settings.SettingsUi;
 import app.morphe.extension.crimera.ui.ButtonView;
 import app.morphe.extension.crimera.ui.DialogView;
+import app.morphe.extension.newx.browser.InAppBrowserMenu;
 import app.morphe.extension.newx.settings.NewXLogger;
 import app.morphe.extension.newx.utils.NewXUtils;
 import app.morphe.extension.shared.StringRef;
@@ -80,89 +76,10 @@ public final class InAppBrowserAdblock {
         return StringRef.str(active ? "piko_newx_adblock_menu_on" : "piko_newx_adblock_menu_off");
     }
 
-    /**
-     * Injection point: click handler of the added row.
-     *
-     * @param originalClick the handler of the row it was added after. It closes the menu and then
-     *                      sends that row's event, so a copy with another event receiver closes
-     *                      the menu for this row.
-     */
+    /** Injection point: click handler of the added row. */
     public static Function0<?> getMenuClickHandler(Function0<?> originalClick) {
-        return new Function0<Object>() {
-            @Override
-            public Object invoke() {
-                closeMenu(originalClick);
-                showDialog();
-                // Compose expects Unit but ignores the value.
-                return null;
-            }
-        };
+        return InAppBrowserMenu.clickHandler(originalClick, InAppBrowserAdblock::showDialog);
     }
-
-    // region menu
-
-    private static void closeMenu(Function0<?> originalClick) {
-        try {
-            Function0<?> closeOnly = withEventReceiver(originalClick, new Function1<Object, Object>() {
-                @Override
-                public Object invoke(Object event) {
-                    return null;
-                }
-            });
-            if (closeOnly != null) closeOnly.invoke();
-        } catch (Exception exception) {
-            // The menu stays open behind the dialog, which is only untidy.
-            NewXLogger.printInfo(() -> "Could not close the in-app browser menu", exception);
-        }
-    }
-
-    /**
-     * Copies a compiler-generated lambda with its captured {@code Function1} replaced. Returns null
-     * when the captured values cannot be matched to a constructor by type.
-     */
-    @Nullable
-    static Function0<?> withEventReceiver(Function0<?> lambda, Function1<?, ?> receiver)
-            throws ReflectiveOperationException {
-        List<Field> captured = new ArrayList<>();
-        for (Field field : lambda.getClass().getDeclaredFields()) {
-            if (!Modifier.isStatic(field.getModifiers())) captured.add(field);
-        }
-        for (Constructor<?> constructor : lambda.getClass().getDeclaredConstructors()) {
-            Class<?>[] types = constructor.getParameterTypes();
-            if (types.length != captured.size()) continue;
-            Object[] arguments = new Object[types.length];
-            List<Field> remaining = new ArrayList<>(captured);
-            boolean replaced = false;
-            for (int index = 0; index < types.length; index++) {
-                Field match = takeOnlyFieldOfType(remaining, types[index]);
-                if (match == null) break;
-                match.setAccessible(true);
-                boolean isReceiver = match.getType() == Function1.class;
-                arguments[index] = isReceiver ? receiver : match.get(lambda);
-                replaced |= isReceiver;
-            }
-            if (!remaining.isEmpty() || !replaced) continue;
-            constructor.setAccessible(true);
-            return (Function0<?>) constructor.newInstance(arguments);
-        }
-        return null;
-    }
-
-    @Nullable
-    private static Field takeOnlyFieldOfType(List<Field> fields, Class<?> type) {
-        Field match = null;
-        for (Iterator<Field> iterator = fields.iterator(); iterator.hasNext(); ) {
-            Field field = iterator.next();
-            if (field.getType() != type) continue;
-            // Two captures of one type cannot be told apart.
-            if (match != null) return null;
-            match = field;
-        }
-        if (match != null) fields.remove(match);
-        return match;
-    }
-
-    // endregion
 
     // region dialog
 
