@@ -44,7 +44,7 @@ public class ScriptletsTest {
     public void scriptRunsTheScriptletWithItsDependenciesOnThisHostOnly() {
         String script = script(true, "example.com##+js(aopr, adBlockDetected)");
 
-        assertTrue(script.contains("location.hostname!==\"www.example.com\""));
+        assertTrue(script.contains("host!==\"www.example.com\""));
         assertTrue(script.contains("abortOnPropertyRead(\"adBlockDetected\")"));
         assertTrue(script.contains("function safeSelf("));
         assertNull(script(true, "example.org##+js(aopr, adBlockDetected)"));

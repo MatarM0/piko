@@ -35,9 +35,11 @@ final class NetworkFilter {
     long[] excludedTargets = NO_HOSTS;
     List<String> methods;
     List<String> excludedMethods;
-    /** Name of the file that answers the request, or null to fail it. */
+    /** Name of the file that answers a blocked request, or null to fail it. */
     String standIn;
-    /** Whether {@link #standIn} only applies to requests that another filter blocks. */
+    /** The matching filter with the highest one decides about the file. */
+    int standInPriority;
+    /** Whether the filter blocks nothing and only names the file for what others block. */
     boolean standInOnly;
 
     private String[] parts;

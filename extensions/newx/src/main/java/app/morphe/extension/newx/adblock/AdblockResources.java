@@ -136,7 +136,10 @@ final class AdblockResources {
     /**
      * The script that runs the scriptlets of a page, or null when there are none.
      *
-     * @param host    limits the script to documents of this host, as it reaches every frame.
+     * <p>It runs once per document, so it can be sent again when it may have come too late before.
+     *
+     * @param host    limits the script to documents of this host, as it reaches every frame. Blank
+     *                frames belong to the host that made them.
      * @param filters what {@link FilterEngine#scriptlets} returns for that host.
      */
     @Nullable
@@ -170,7 +173,11 @@ final class AdblockResources {
             }
             invocations.append(")}catch(e){}\n");
         }
-        return "(function(){if(location.hostname!==" + JSONObject.quote(host) + ")return;\n"
+        return "(function(){let host=location.hostname;\n"
+                + "if(!host)try{host=parent.location.hostname}catch(e){}\n"
+                + "const ran=Symbol.for('piko.scriptlets');\n"
+                + "if(host!==" + JSONObject.quote(host) + "||document[ran])return;\n"
+                + "Object.defineProperty(document,ran,{value:true});\n"
                 + "const scriptletGlobals={};\n"
                 + String.join("\n", code.values()) + '\n' + invocations + "})()";
     }

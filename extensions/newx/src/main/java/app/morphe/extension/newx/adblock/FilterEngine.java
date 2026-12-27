@@ -6,8 +6,6 @@
 
 package app.morphe.extension.newx.adblock;
 
-import androidx.annotation.Nullable;
-
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -66,6 +64,23 @@ final class FilterEngine {
                 for (long source : filter.sources) byKey.add(source ^ SOURCE_KEY_SALT, filter);
             } else {
                 unkeyed.add(filter);
+            }
+        }
+
+        /** All matches, where {@link #find} stops at the first. */
+        List<NetworkFilter> findAll(FilterRequest request, long[] tokens) {
+            Set<NetworkFilter> matches = new LinkedHashSet<>();
+            for (long token : tokens) findAllInBucket(token, request, matches);
+            for (long source : request.sourceHashes) findAllInBucket(source ^ SOURCE_KEY_SALT, request, matches);
+            for (NetworkFilter filter : unkeyed) {
+                if (filter.matches(request)) matches.add(filter);
+            }
+            return new ArrayList<>(matches);
+        }
+
+        private void findAllInBucket(long key, FilterRequest request, Set<NetworkFilter> matches) {
+            for (int index = byKey.first(key); byKey.holds(index, key); index++) {
+                if (byKey.valueAt(index).matches(request)) matches.add(byKey.valueAt(index));
             }
         }
 
@@ -215,18 +230,13 @@ final class FilterEngine {
         if (request.host.isEmpty()) return Decision.ALLOW;
         long[] tokens = tokensOf(request.lowerUrl);
 
-        NetworkFilter important = importantBlocks.find(request, tokens);
-        if (important != null) return blocked(important, request, tokens);
+        if (importantBlocks.find(request, tokens) != null) return blocked(request, tokens);
 
-        NetworkFilter block = null;
         boolean blockedHost = blockedHosts.containsAny(request.hostHashes)
                 || request.thirdParty && thirdPartyHosts.containsAny(request.hostHashes);
-        if (!blockedHost) {
-            block = blocks.find(request, tokens);
-            if (block == null) return Decision.ALLOW;
-        }
+        if (!blockedHost && blocks.find(request, tokens) == null) return Decision.ALLOW;
         if (exceptions.find(request, tokens) != null) return Decision.ALLOW;
-        return blocked(block, request, tokens);
+        return blocked(request, tokens);
     }
 
     /** The scriptlet filters for documents of this host, exceptions included. */
@@ -289,11 +299,17 @@ final class FilterEngine {
         sheet.append('\n');
     }
 
-    /** @param filter the filter that blocks the request, or null when a plain host entry does. */
-    private Decision blocked(@Nullable NetworkFilter filter, FilterRequest request, long[] tokens) {
-        NetworkFilter source = filter == null || filter.standIn == null ? standIns.find(request, tokens) : filter;
-        if (source == null || standInExceptions.find(request, tokens) != null) return Decision.BLOCK;
-        return new Decision(Verdict.BLOCK, source.standIn);
+    /** Any filter may name the stand-in, whichever one blocks the request. */
+    private Decision blocked(FilterRequest request, long[] tokens) {
+        NetworkFilter best = null;
+        for (NetworkFilter filter : standIns.findAll(request, tokens)) {
+            if (best == null || filter.standInPriority > best.standInPriority) best = filter;
+        }
+        if (best == null || best.standIn == null) return Decision.BLOCK;
+        for (NetworkFilter exception : standInExceptions.findAll(request, tokens)) {
+            if (exception.standIn == null || exception.standIn.equals(best.standIn)) return Decision.BLOCK;
+        }
+        return new Decision(Verdict.BLOCK, best.standIn);
     }
 
     // region tokens

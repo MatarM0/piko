@@ -6,8 +6,6 @@
 
 package app.morphe.extension.newx.adblock;
 
-import androidx.annotation.Nullable;
-
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -31,6 +29,8 @@ final class FilterParser {
             "[-ext-",
     };
     private static final int MIN_SUBSTRING_PATTERN = 3;
+    /** Puts the stand-ins of {@code $important} filters above all others. */
+    private static final int IMPORTANT_PRIORITY = 10_000_000;
 
     private final FilterEngine.Builder engine;
 
@@ -125,6 +125,11 @@ final class FilterParser {
             engine.addSpecificCosmetic(domain, rule, exception != negated);
         }
         if (!included && !exception) engine.addGenericCosmetic(rule);
+    }
+
+    /** A quick check that leaves out most other lines. */
+    static boolean isScriptlet(String line) {
+        return line.contains("#+js(");
     }
 
     private void addScriptlet(String domains, String kind, String body, boolean trusted) {
@@ -249,9 +254,10 @@ final class FilterParser {
                 || filter.excludedTargets.length > 0;
         if (!exception && !restricted && filter.regex == null && !filter.hostAnchor
                 && filter.pattern.replace("*", "").length() < MIN_SUBSTRING_PATTERN) return;
-        if (filter.standInOnly) {
-            if (exception || filter.standIn != null) engine.addStandIn(filter.prepare(), exception);
-            return;
+        if (filter.standIn != null || filter.standInOnly) {
+            if (options.important) filter.standInPriority += IMPORTANT_PRIORITY;
+            engine.addStandIn(filter.prepare(), exception);
+            if (filter.standInOnly) return;
         }
         engine.addNetworkFilter(filter.prepare(), exception, options.important);
     }
@@ -442,10 +448,10 @@ final class FilterParser {
                 }
                 case "redirect", "rewrite" -> {
                     if (exception) return false;
-                    filter.standIn = standIn(value);
+                    setStandIn(filter, value);
                 }
                 case "redirect-rule" -> {
-                    filter.standIn = standIn(value);
+                    setStandIn(filter, value);
                     filter.standInOnly = true;
                 }
                 case "empty" -> filter.standIn = "empty";
@@ -494,13 +500,13 @@ final class FilterParser {
         return result;
     }
 
-    /** The file that {@code redirect=} names, without its priority, or null for a plain block. */
-    @Nullable
-    private static String standIn(String value) {
+    /** Reads {@code redirect=name:priority}. An exception can leave out the name to match all. */
+    private static void setStandIn(NetworkFilter filter, String value) {
         int priority = value.lastIndexOf(':');
-        boolean hasPriority = priority > 0 && value.substring(priority + 1).matches("-?\\d+");
+        boolean hasPriority = priority > 0 && value.substring(priority + 1).matches("-?\\d{1,6}");
         String name = hasPriority ? value.substring(0, priority) : value;
-        return name.isEmpty() || name.equals("none") ? null : name;
+        if (!name.isEmpty()) filter.standIn = name;
+        if (hasPriority) filter.standInPriority = Integer.parseInt(value.substring(priority + 1));
     }
 
     // endregion

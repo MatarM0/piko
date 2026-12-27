@@ -124,7 +124,10 @@ public class FilterEngineTest {
                 "||plain.net/ima.js$script,redirect-rule=google-ima.js",
                 "||unblocked.net^$script,redirect-rule=noop.js",
                 "||cancelled.net^$script,redirect=noop.js",
-                "@@||cancelled.net^$script,redirect-rule=noop.js"
+                "@@||cancelled.net^$script,redirect-rule=noop.js",
+                "||both.net^",
+                "||both.net^$script,redirect=noop.js",
+                "||both.net/gpt.js$script,redirect=gpt.js:5"
         );
 
         assertEquals("noop.js", standIn(engine, "https://ads.net/a.js"));
@@ -133,6 +136,9 @@ public class FilterEngineTest {
         assertFalse(blocks(engine, "https://unblocked.net/a.js", FilterRequest.SCRIPT));
         assertTrue(blocks(engine, "https://cancelled.net/a.js", FilterRequest.SCRIPT));
         assertNull(standIn(engine, "https://cancelled.net/a.js"));
+        // Another filter blocks this host first, and the higher priority wins.
+        assertEquals("noop.js", standIn(engine, "https://both.net/a.js"));
+        assertEquals("gpt.js", standIn(engine, "https://both.net/gpt.js"));
     }
 
     private static String standIn(FilterEngine engine, String url) {

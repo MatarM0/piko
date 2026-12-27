@@ -46,11 +46,6 @@ final class DocumentStartScripts {
     /** Set when the web view has no such function, or belongs to another screen by now. */
     private boolean disabled;
 
-    /** Whether the script of this host was set before its document was created. */
-    boolean covers(String host) {
-        return byHost.containsKey(host);
-    }
-
     /** Sets the script that runs in documents of {@code host}, or removes it if null. */
     void set(WebView webView, String host, @Nullable String script) {
         Installed current = byHost.get(host);

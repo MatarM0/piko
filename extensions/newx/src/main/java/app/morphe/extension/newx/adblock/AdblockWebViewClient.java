@@ -40,8 +40,11 @@ import app.morphe.extension.shared.Utils;
 final class AdblockWebViewClient extends WebViewClient {
     /** How long the first requests may wait for the stored lists to be compiled. */
     private static final long ENGINE_TIMEOUT_MILLIS = 3_000;
-    /** How long a page may wait for the main thread to set its scriptlets. */
-    private static final long SCRIPTLETS_TIMEOUT_MILLIS = 1_000;
+    /**
+     * How long a page may wait for its scriptlets, first to be read and then to be set by the main
+     * thread. Without them a site can notice the ad blocker, and only a cold start takes this long.
+     */
+    private static final long SCRIPTLETS_TIMEOUT_MILLIS = 10_000;
     private static final Map<String, String> STAND_IN_HEADERS = Map.of("Access-Control-Allow-Origin", "*");
 
     /** Adopted style sheets are exempt from the page's content security policy. */
@@ -154,7 +157,7 @@ final class AdblockWebViewClient extends WebViewClient {
 
     /** Called before the document arrives, so that the scriptlets run ahead of the page's scripts. */
     private void prepareScriptlets(WebView view, Page opened) {
-        String script = isActive() ? scriptletsOf(opened, updater.awaitEngine(ENGINE_TIMEOUT_MILLIS)) : null;
+        String script = isActive() ? scriptletsOf(opened, updater.awaitScriptlets(SCRIPTLETS_TIMEOUT_MILLIS)) : null;
         CountDownLatch ready = new CountDownLatch(1);
         Utils.runOnMainThread(() -> {
             documentStartScripts.set(view, opened.host, script);
@@ -185,13 +188,16 @@ final class AdblockWebViewClient extends WebViewClient {
         blockedRequests.set(0);
     }
 
-    /** For pages that no earlier event announced, and WebViews without document start scripts. */
+    /**
+     * For pages whose scriptlets were not set in time, and WebViews without document start scripts.
+     * Does nothing in documents where they ran already.
+     */
     private void runLateScriptlets(WebView view, String url) {
         try {
             if (url == null || !url.startsWith("http")) return;
             Page opened = new Page(url);
-            if (documentStartScripts.covers(opened.host) || !isActiveOn(opened.host)) return;
-            String script = scriptletsOf(opened, updater.engineOrNull());
+            if (!isActiveOn(opened.host)) return;
+            String script = scriptletsOf(opened, updater.scriptletsOrNull());
             if (script != null) view.evaluateJavascript(script, null);
         } catch (RuntimeException exception) {
             NewXLogger.printException(() -> "Failed to run scriptlets", exception);
@@ -262,7 +268,7 @@ final class AdblockWebViewClient extends WebViewClient {
                 documentStartScripts.set(
                         view,
                         opened.host,
-                        isActiveOn(opened.host) ? scriptletsOf(opened, updater.engineOrNull()) : null
+                        isActiveOn(opened.host) ? scriptletsOf(opened, updater.scriptletsOrNull()) : null
                 );
             }
         } catch (RuntimeException exception) {
