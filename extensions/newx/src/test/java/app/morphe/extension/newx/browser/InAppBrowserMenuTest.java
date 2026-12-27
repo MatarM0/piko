@@ -1,4 +1,4 @@
-package app.morphe.extension.newx.adblock;
+package app.morphe.extension.newx.browser;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
@@ -11,7 +11,7 @@ import java.util.List;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
 
-public class MenuClickHandlerTest {
+public class InAppBrowserMenuTest {
     @Test
     public void copiedHandlerClosesTheMenuWithoutSendingTheOriginalEvent() throws ReflectiveOperationException {
         List<Object> events = new ArrayList<>();
@@ -19,7 +19,7 @@ public class MenuClickHandlerTest {
         Function0<?> original = new RowClick(recordInto(events), state, (byte) 1);
 
         List<Object> redirected = new ArrayList<>();
-        InAppBrowserAdblock.withEventReceiver(original, recordInto(redirected)).invoke();
+        InAppBrowserMenu.withEventReceiver(original, recordInto(redirected)).invoke();
 
         assertEquals(1, state.closed);
         assertEquals(List.of(), events);
@@ -28,8 +28,24 @@ public class MenuClickHandlerTest {
 
     @Test
     public void refusesHandlersWhoseCapturesAreAmbiguous() throws ReflectiveOperationException {
-        assertNull(InAppBrowserAdblock.withEventReceiver(
+        assertNull(InAppBrowserMenu.withEventReceiver(
                 new AmbiguousClick(event -> null, event -> null), event -> null));
+    }
+
+    @Test
+    public void rowBelowAnotherAddedRowClosesTheMenuAndRunsOnlyItsOwnAction() {
+        List<Object> events = new ArrayList<>();
+        List<String> actions = new ArrayList<>();
+        MenuState state = new MenuState();
+        Function0<?> original = new RowClick(recordInto(events), state, (byte) 1);
+
+        Function0<?> first = InAppBrowserMenu.clickHandler(original, () -> actions.add("first"));
+        Function0<?> second = InAppBrowserMenu.clickHandler(first, () -> actions.add("second"));
+        second.invoke();
+
+        assertEquals(1, state.closed);
+        assertEquals(List.of(), events);
+        assertEquals(List.of("second"), actions);
     }
 
     private static Function1<Object, Object> recordInto(List<Object> events) {
