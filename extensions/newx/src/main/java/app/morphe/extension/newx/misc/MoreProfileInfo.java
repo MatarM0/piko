@@ -59,13 +59,13 @@ public final class MoreProfileInfo {
     }
 
     /** Hook entry point: returns true when X must not handle the event of a tap on a profile. */
-    public static boolean onProfileEvent(Object event) {
+    public static boolean onProfileEvent(Object profile, Object event) {
         Account account;
         synchronized (LISTS_EVENTS) {
             account = LISTS_EVENTS.get(event);
         }
         if (account == null) return false;
-        FollowedListsSheet.open(account.id, account.screenName);
+        FollowedListsSheet.open(account.id, account.screenName, listId -> openList(profile, listId));
         return true;
     }
 
@@ -168,6 +168,10 @@ public final class MoreProfileInfo {
 
     private static Object likesIcon() {
         return null;
+    }
+
+    /** Opens the screen of a list on top of the given profile screen. */
+    private static void openList(Object profile, long listId) {
     }
 
     private static Object listsIcon() {

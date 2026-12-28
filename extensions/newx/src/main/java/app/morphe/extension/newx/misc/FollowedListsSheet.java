@@ -9,8 +9,6 @@ package app.morphe.extension.newx.misc;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.app.Activity;
-import android.content.Intent;
-import android.net.Uri;
 import android.widget.LinearLayout;
 
 import org.json.JSONArray;
@@ -20,6 +18,7 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongConsumer;
 
 import app.morphe.extension.crimera.sheet.BottomSheetView;
 import app.morphe.extension.crimera.sheet.IconView;
@@ -37,7 +36,7 @@ final class FollowedListsSheet {
     private static final String LISTS_PATH = "/1.1/lists/subscriptions.json?count=200&user_id=";
     private static final int MAX_PAGES = 5;
 
-    record XList(String id, String name, String owner, long members) {
+    record XList(long id, String name, String owner, long members) {
     }
 
     record Page(List<XList> lists, String nextCursor) {
@@ -46,12 +45,13 @@ final class FollowedListsSheet {
     private FollowedListsSheet() {
     }
 
-    static void open(long accountId, String screenName) {
+    /** Gives the ID of a tapped list to {@code opener}. */
+    static void open(long accountId, String screenName, LongConsumer opener) {
         Utils.showToastShort(str("piko_newx_more_profile_info_lists_loading"));
         Utils.runOnBackgroundThread(() -> {
             try {
                 List<XList> lists = request(accountId);
-                Utils.runOnMainThread(() -> show(lists, screenName));
+                Utils.runOnMainThread(() -> show(lists, screenName, opener));
             } catch (IOException | RuntimeException exception) {
                 NewXLogger.printException(() -> "Failed to get the followed lists", exception);
                 Utils.showToastShort(
@@ -80,7 +80,7 @@ final class FollowedListsSheet {
                 JSONObject list = lists.getJSONObject(index);
                 JSONObject owner = list.optJSONObject("user");
                 parsed.add(new XList(
-                        list.getString("id_str"),
+                        Long.parseLong(list.getString("id_str")),
                         list.getString("name"),
                         owner == null ? "" : owner.optString("screen_name"),
                         list.optLong("member_count")
@@ -88,12 +88,12 @@ final class FollowedListsSheet {
             }
             String next = page.optString("next_cursor_str");
             return new Page(parsed, next.isEmpty() || next.equals("0") ? null : next);
-        } catch (JSONException exception) {
+        } catch (JSONException | NumberFormatException exception) {
             throw new IOException("unexpected answer", exception);
         }
     }
 
-    private static void show(List<XList> lists, String screenName) {
+    private static void show(List<XList> lists, String screenName, LongConsumer opener) {
         Activity activity = NewXUtils.findUsableActivity(null);
         if (activity == null) return;
         if (lists.isEmpty()) {
@@ -121,19 +121,19 @@ final class FollowedListsSheet {
                     theme.primaryAccent(activity),
                     theme.surfaceVariant(activity)
             );
-            row.setOnClickListener(ignored -> sheet.dismiss(() -> openList(activity, list.id)));
+            row.setOnClickListener(ignored -> {
+                sheet.dismiss();
+                openList(opener, list.id);
+            });
             rows.addView(row);
         }
         sheet.setScrollableBodyView(rows);
         sheet.show();
     }
 
-    private static void openList(Activity activity, String id) {
+    private static void openList(LongConsumer opener, long id) {
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://x.com/i/lists/" + id));
-            intent.setPackage(activity.getPackageName());
-            intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            activity.startActivity(intent);
+            opener.accept(id);
         } catch (RuntimeException exception) {
             NewXLogger.printException(() -> "Failed to open list " + id, exception);
         }

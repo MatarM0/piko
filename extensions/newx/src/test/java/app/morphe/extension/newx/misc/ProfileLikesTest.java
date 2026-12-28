@@ -40,7 +40,7 @@ public class ProfileLikesTest {
     public void readsFollowedListsAndTheNextPage() throws IOException {
         FollowedListsSheet.Page page = FollowedListsSheet.parse("{\"next_cursor_str\":\"77\",\"lists\":["
                 + "{\"id_str\":\"5\",\"name\":\"News\",\"member_count\":9,\"user\":{\"screen_name\":\"ann\"}}]}");
-        assertEquals(List.of(new FollowedListsSheet.XList("5", "News", "ann", 9)), page.lists());
+        assertEquals(List.of(new FollowedListsSheet.XList(5, "News", "ann", 9)), page.lists());
         assertEquals("77", page.nextCursor());
         assertNull(FollowedListsSheet.parse("{\"next_cursor_str\":\"0\",\"lists\":[]}").nextCursor());
     }

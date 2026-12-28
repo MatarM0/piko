@@ -64,6 +64,13 @@ private val infoItemFingerprint =
 /** The event of a tap on the link of a profile. */
 private val linkEventFingerprint = toStringModelFingerprint("WebsiteClicked", "url")
 
+/** Leads to the screen of one list. */
+private val listScreenFingerprint =
+    Fingerprint(
+        name = "toString",
+        strings = listOf("ListsTimelineArgs(listId="),
+    )
+
 /** Signs the requests that X sends to its own API. */
 private val authorizationInterceptorFingerprint =
     Fingerprint(
@@ -251,14 +258,62 @@ private fun hookLinkEvent(
             parameters = listOf(eventType),
             custom = { method, _ -> !AccessFlags.STATIC.isSet(method.accessFlags) && method.implementation != null },
         ).requireSingle("profile event handler").method
+    extension.implementListNavigation(handler)
     handler.insertHook(index = 0) {
         val handled = scratchRegister(RegisterLimit.FOUR_BIT)
         invokeStatic(
-            methodReference("$MORE_PROFILE_INFO_DESCRIPTOR->onProfileEvent($OBJECT_DESCRIPTOR)Z"),
+            methodReference("$MORE_PROFILE_INFO_DESCRIPTOR->onProfileEvent($OBJECT_DESCRIPTOR$OBJECT_DESCRIPTOR)Z"),
+            handler.p0Register,
             handler.p0Register + 1,
         )
         moveResult(handled, "Z")
         ifEqz(handled, Target.Original)
+        returnVoid()
+    }
+}
+
+/** Opens a list with the navigator that [handler], the profile's event handler, opens screens with. */
+private fun MutableClass.implementListNavigation(handler: Method) {
+    val profileType = handler.definingClass
+    val navigate =
+        requireExactlyOne(
+            "NewX profile navigation call",
+            handler.implementation!!.instructions
+                .filter { it.opcode == Opcode.INVOKE_INTERFACE || it.opcode == Opcode.INVOKE_INTERFACE_RANGE }
+                .mapNotNull { it.getReference<MethodReference>() }
+                .filter {
+                    it.definingClass.startsWith("Lcom/x/navigation/") &&
+                        it.returnType == "V" &&
+                        it.parameterTypes.size == 2 &&
+                        it.parameterTypes[1].toString() == "Z"
+                }.distinct(),
+        ) { it.toString() }
+    val navigator =
+        classDefByOrNull(profileType)!!.requireSingleInstanceField(navigate.definingClass, "profile navigator")
+    val listScreenType = listScreenFingerprint.requireSingle("ListsTimelineArgs.toString").originalClassDef.type
+    val constructor =
+        requireExactlyOne(
+            "NewX list screen constructor",
+            classDefByOrNull(listScreenType)!!.methods.filter { method ->
+                method.name == "<init>" && method.parameterTypes.map(CharSequence::toString) == listOf("J")
+            },
+        ) { it.toString() }
+
+    replaceBridge(
+        name = "openList",
+        parameters = "${OBJECT_DESCRIPTOR}J",
+        returnType = "V",
+        minLocals = 2,
+    ) { bridge ->
+        val profile = bridge.p0Register
+        val listId = profile + 1
+        checkCast(profile, profileType)
+        iget(profile, profile, navigator)
+        newInstance(0, listScreenType)
+        invokeDirect(constructor, 0, listId, listId + 1)
+        // On top of the profile, like every other screen that is opened from it.
+        constInt(1, 0)
+        invokeInterface(navigate, profile, 0, 1)
         returnVoid()
     }
 }
