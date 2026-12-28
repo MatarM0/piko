@@ -54,6 +54,7 @@ internal object Constants {
     const val MEDIA_TAB_RESOLVER_DESCRIPTOR = "$EXTENSION_PACKAGE/misc/MediaTabResolver;"
     const val PROFILE_POST_SORTING_RESOLVER_DESCRIPTOR = "$EXTENSION_PACKAGE/misc/ProfilePostSortingResolver;"
     const val PROFILE_DEFAULT_TAB_RESOLVER_DESCRIPTOR = "$EXTENSION_PACKAGE/misc/ProfileDefaultTabResolver;"
+    const val MORE_PROFILE_INFO_DESCRIPTOR = "$EXTENSION_PACKAGE/misc/MoreProfileInfo;"
     const val EXPLORE_PAGE_DESCRIPTOR = "$EXTENSION_PACKAGE/explore/ExplorePage;"
     const val POLL_RESULTS_FORMATTER_DESCRIPTOR = "$EXTENSION_PACKAGE/misc/PollResultsFormatter;"
     const val FONT_CLASS = "$EXTENSION_PACKAGE/misc/UpdateFont"
