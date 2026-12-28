@@ -46,7 +46,7 @@ private const val LIST_DESCRIPTOR = "Ljava/util/List;"
 
 /** The profile as X loaded it. */
 private val profileUserFingerprint =
-    toStringModelFingerprint("ProfileUser", "id", "tweetCounts", "publishedArticleCount")
+    toStringModelFingerprint("ProfileUser", "id", "screenName", "publishedArticleCount")
 
 /** One icon and text pair in the row that holds the location, the link and the join date. */
 private val infoItemFingerprint =
@@ -61,7 +61,7 @@ private val infoItemFingerprint =
 /** The drawable behind each getter in the extension that returns an icon. */
 private val ICON_GETTERS =
     mapOf(
-        "postsIcon" to "ic_vector_post_stroke",
+        "likesIcon" to "ic_vector_heart_stroke",
         "articlesIcon" to "ic_vector_article",
         "accountIdIcon" to "ic_vector_person_stroke",
     )
@@ -70,7 +70,7 @@ private val ICON_GETTERS =
 val newXMoreProfileInfoPatch =
     patch(
         name = "NewX: More information on profile",
-        description = "Adds the number of posts, the number of articles and the account ID to profile pages.",
+        description = "Adds the number of likes, the number of articles and the account ID to profile pages.",
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
@@ -88,6 +88,18 @@ val newXMoreProfileInfoPatch =
             order = 170,
             defaultValue = true,
         )
+        // Separate and off by default, because it sends the opened profile to another service.
+        newXToggle(
+            id = "newx.post_actions_media.more_profile_info_likes",
+            category = Categories.POST_ACTIONS_MEDIA,
+            strings =
+                settingStrings(
+                    "piko_newx_more_profile_info_likes_title",
+                    summary = "piko_newx_more_profile_info_likes_summary",
+                ),
+            order = 171,
+            defaultValue = false,
+        )
 
         execute {
             val userMatch = profileUserFingerprint.requireSingle("ProfileUser.toString")
@@ -99,12 +111,13 @@ val newXMoreProfileInfoPatch =
             extension.implementUserGetters(userMatch.originalMethod)
             extension.implementItemFactory(itemMatch.originalMethod)
 
-            hookInfoItems(userType, itemType)
+            hookInfoItems(extension, userType, itemType)
         }
     }
 
 /** Appends the extra items to the list that the profile header is built from. */
 private fun hookInfoItems(
+    extension: MutableClass,
     userType: String,
     itemType: String,
 ) {
@@ -169,18 +182,50 @@ private fun hookInfoItems(
         )
         moveResult(listRegister, LIST_DESCRIPTOR)
     }
+
+    // The method belongs to the coroutine lambda that builds the whole header. The extension keeps
+    // that lambda, so that it can build the header again once the number of likes is known.
+    method.insertHook(index = 0) {
+        invokeStatic(
+            methodReference("$MORE_PROFILE_INFO_DESCRIPTOR->onHeaderBuild($OBJECT_DESCRIPTOR)V"),
+            method.p0Register,
+        )
+    }
+    val builderType = method.definingClass
+    val invokeSuspend =
+        requireExactlyOne(
+            "NewX profile header builder invokeSuspend",
+            classDefByOrNull(builderType)!!.methods.filter {
+                it.name == "invokeSuspend" &&
+                    it.returnType == OBJECT_DESCRIPTOR &&
+                    AccessFlags.PUBLIC.isSet(it.accessFlags)
+            },
+        ) { it.toString() }
+    extension.replaceBridge(
+        name = "rebuildHeader",
+        parameters = OBJECT_DESCRIPTOR,
+        returnType = "V",
+        minLocals = 1,
+    ) { bridge ->
+        checkCast(bridge.p0Register, builderType)
+        // Only checked for a failure, which null is not.
+        constInt(0, 0)
+        invokeVirtual(invokeSuspend, bridge.p0Register, 0)
+        returnVoid()
+    }
 }
 
 private fun MutableClass.implementUserGetters(userToString: Method) {
-    mapOf(
-        "postCount" to "tweetCounts",
-        "articleCount" to "publishedArticleCount",
-    ).forEach { (getter, label) ->
-        val field = userToString.fieldForOutlinedToStringField(label)
-        if (!field.type.startsWith("Ljava/lang/")) {
-            throw PatchException("NewX ProfileUser.$label is not a boxed number: $field")
-        }
-        replaceBridge(name = getter, parameters = OBJECT_DESCRIPTOR, returnType = OBJECT_DESCRIPTOR) { bridge ->
+    val articleCount = userToString.fieldForOutlinedToStringField("publishedArticleCount")
+    if (!articleCount.type.startsWith("Ljava/lang/")) {
+        throw PatchException("NewX published article count is not a boxed number: $articleCount")
+    }
+    val screenName = userToString.fieldForOutlinedToStringField("screenName")
+    listOf(
+        Triple("articleCount", OBJECT_DESCRIPTOR, articleCount),
+        Triple("screenName", STRING_DESCRIPTOR, screenName),
+    ).forEach { (getter, returnType, field) ->
+        replaceBridge(name = getter, parameters = OBJECT_DESCRIPTOR, returnType = returnType) { bridge ->
             val register = bridge.p0Register
             checkCast(register, field.definingClass)
             iget(register, register, field)
