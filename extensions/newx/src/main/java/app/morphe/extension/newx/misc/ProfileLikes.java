@@ -6,35 +6,34 @@
 
 package app.morphe.extension.newx.misc;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
 import app.morphe.extension.newx.settings.NewXLogger;
-import app.morphe.extension.newx.translation.TranslationHttp;
 
 /**
- * The number of posts that accounts liked. X does not send it to NewX, so it comes from FxTwitter's
- * public API.
+ * The number of posts that accounts liked. NewX does not ask X for it, so it is requested the way
+ * the old X app does.
  */
 final class ProfileLikes {
-    private static final String PROFILE_ENDPOINT = "https://api.fxtwitter.com/";
+    private static final String USERS_PATH = "/1.1/users/lookup.json?user_id=";
     private static final int MAX_ACCOUNTS = 200;
     private static final long KEEP_MILLIS = 10 * 60 * 1000;
     private static final long KEEP_FAILURE_MILLIS = 60 * 1000;
 
     interface Source {
-        long likesOf(long accountId, String screenName) throws IOException;
+        long likesOf(long accountId) throws IOException;
     }
 
-    /** A null count is a request that failed. It is kept too, so that it isn't repeated at once. */
-    private record Answer(Long count, long expiresAt) {
+    /** Either the count or why there is none. */
+    record Answer(Long count, String error, long expiresAt) {
     }
 
     private final Source source;
@@ -46,7 +45,7 @@ final class ProfileLikes {
             return size() > MAX_ACCOUNTS;
         }
     };
-    /** What to run when a request that is under way succeeds. */
+    /** What to run when a request that is under way ends. */
     private final Map<Long, Runnable> pending = new HashMap<>();
 
     ProfileLikes(Source source, Executor background, Executor main) {
@@ -56,55 +55,52 @@ final class ProfileLikes {
     }
 
     /**
-     * Returns the known count, or null. When it is not known yet, requests it and then runs the
+     * Returns the known answer, or null. When there is none yet, requests it and then runs the
      * latest {@code onLoaded} given for the account on the main thread.
      */
-    Long get(long accountId, String screenName, Runnable onLoaded) {
-        if (screenName == null || screenName.isEmpty()) return null;
+    Answer get(long accountId, Runnable onLoaded) {
         synchronized (this) {
             Answer answer = answers.get(accountId);
-            if (answer != null && System.currentTimeMillis() < answer.expiresAt) return answer.count;
-            if (pending.put(accountId, onLoaded) != null) return answer == null ? null : answer.count;
+            if (answer != null && System.currentTimeMillis() < answer.expiresAt) return answer;
+            if (pending.put(accountId, onLoaded) != null) return null;
         }
-        background.execute(() -> load(accountId, screenName));
+        background.execute(() -> load(accountId));
         return null;
     }
 
-    private void load(long accountId, String screenName) {
-        Long count = null;
+    private void load(long accountId) {
+        Answer answer;
         try {
-            count = source.likesOf(accountId, screenName);
+            answer = new Answer(source.likesOf(accountId), null, System.currentTimeMillis() + KEEP_MILLIS);
         } catch (IOException | RuntimeException exception) {
             NewXLogger.printException(() -> "Failed to get the number of likes", exception);
+            answer = new Answer(
+                    null, String.valueOf(exception.getMessage()), System.currentTimeMillis() + KEEP_FAILURE_MILLIS);
         }
-        long keepMillis = count == null ? KEEP_FAILURE_MILLIS : KEEP_MILLIS;
         Runnable onLoaded;
         synchronized (this) {
-            answers.put(accountId, new Answer(count, System.currentTimeMillis() + keepMillis));
+            answers.put(accountId, answer);
             onLoaded = pending.remove(accountId);
         }
-        if (count != null && onLoaded != null) main.execute(onLoaded);
+        if (onLoaded != null) main.execute(onLoaded);
     }
 
-    static long request(long accountId, String screenName) throws IOException {
-        if (!screenName.matches("\\w+")) throw new IOException("Not a username");
-        String response = TranslationHttp.get(
-                PROFILE_ENDPOINT + screenName,
-                Collections.singletonMap("User-Agent", "Mozilla/5.0")
-        );
-        return parse(response, accountId);
+    static long request(long accountId) throws IOException {
+        return parse(XApi.get(USERS_PATH + accountId), accountId);
     }
 
     static long parse(String response, long accountId) throws IOException {
         try {
-            JSONObject user = new JSONObject(response).getJSONObject("user");
-            // A username can have moved to another account since X stored this profile.
-            if (!String.valueOf(accountId).equals(user.getString("id"))) {
-                throw new IOException("FxTwitter returned another account");
+            JSONArray users = new JSONArray(response);
+            for (int index = 0; index < users.length(); index++) {
+                JSONObject user = users.getJSONObject(index);
+                if (String.valueOf(accountId).equals(user.getString("id_str"))) {
+                    return user.getLong("favourites_count");
+                }
             }
-            return user.getLong("likes");
+            throw new IOException("account not found");
         } catch (JSONException exception) {
-            throw new IOException("Malformed FxTwitter response", exception);
+            throw new IOException("unexpected answer", exception);
         }
     }
 }

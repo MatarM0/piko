@@ -17,7 +17,7 @@ import java.util.Map;
  * HTTP for the translation providers. Failures name only the host, so request URLs and
  * credentials never reach exception messages.
  */
-public final class TranslationHttp {
+final class TranslationHttp {
     private static final String UTF_8 = StandardCharsets.UTF_8.name();
     private static final int CONNECT_TIMEOUT_MILLIS = 10_000;
     private static final int READ_TIMEOUT_MILLIS = 10_000;
@@ -30,7 +30,7 @@ public final class TranslationHttp {
     private TranslationHttp() {
     }
 
-    public static String get(String url, Map<String, String> headers) throws IOException {
+    static String get(String url, Map<String, String> headers) throws IOException {
         HttpURLConnection connection = open("GET", url, headers, READ_TIMEOUT_MILLIS);
         try {
             return read(connection, headers);

@@ -6,6 +6,8 @@
 
 package app.crimera.patches.newx.misc.profileinfo
 
+import app.crimera.bytecode.RegisterLimit
+import app.crimera.bytecode.Target
 import app.crimera.bytecode.insertHook
 import app.crimera.bytecode.methodReference
 import app.crimera.patches.common.requireExactlyOne
@@ -43,6 +45,7 @@ import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val LIST_DESCRIPTOR = "Ljava/util/List;"
+private const val CHAIN_DESCRIPTOR = "Lokhttp3/Interceptor\$Chain;"
 
 /** The profile as X loaded it. */
 private val profileUserFingerprint =
@@ -58,10 +61,22 @@ private val infoItemFingerprint =
         "onClickEvent",
     )
 
+/** The event of a tap on the link of a profile. */
+private val linkEventFingerprint = toStringModelFingerprint("WebsiteClicked", "url")
+
+/** Signs the requests that X sends to its own API. */
+private val authorizationInterceptorFingerprint =
+    Fingerprint(
+        name = "intercept",
+        parameters = listOf(CHAIN_DESCRIPTOR),
+        strings = listOf("AuthorizationInterceptor: Skipping non-X domain "),
+    )
+
 /** The drawable behind each getter in the extension that returns an icon. */
 private val ICON_GETTERS =
     mapOf(
         "likesIcon" to "ic_vector_heart_stroke",
+        "listsIcon" to "ic_vector_lists_stroke",
         "articlesIcon" to "ic_vector_article",
         "accountIdIcon" to "ic_vector_person_stroke",
     )
@@ -70,7 +85,8 @@ private val ICON_GETTERS =
 val newXMoreProfileInfoPatch =
     patch(
         name = "NewX: More information on profile",
-        description = "Adds the number of likes, the number of articles and the account ID to profile pages.",
+        description = "Adds the number of likes, the followed lists, the number of articles and the account ID to " +
+                "profile pages.",
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
@@ -88,18 +104,6 @@ val newXMoreProfileInfoPatch =
             order = 170,
             defaultValue = true,
         )
-        // Separate and off by default, because it sends the opened profile to another service.
-        newXToggle(
-            id = "newx.post_actions_media.more_profile_info_likes",
-            category = Categories.POST_ACTIONS_MEDIA,
-            strings =
-                settingStrings(
-                    "piko_newx_more_profile_info_likes_title",
-                    summary = "piko_newx_more_profile_info_likes_summary",
-                ),
-            order = 171,
-            defaultValue = false,
-        )
 
         execute {
             val userMatch = profileUserFingerprint.requireSingle("ProfileUser.toString")
@@ -112,6 +116,8 @@ val newXMoreProfileInfoPatch =
             extension.implementItemFactory(itemMatch.originalMethod)
 
             hookInfoItems(extension, userType, itemType)
+            hookLinkEvent(extension, itemMatch.originalMethod.fieldForOutlinedToStringField("onClickEvent").type)
+            hookSignedRequests()
         }
     }
 
@@ -215,6 +221,59 @@ private fun hookInfoItems(
     }
 }
 
+/** Lets the extension handle the taps on its own items before the profile does. */
+private fun hookLinkEvent(
+    extension: MutableClass,
+    eventType: String,
+) {
+    val linkEventType = linkEventFingerprint.requireSingle("WebsiteClicked.toString").originalClassDef.type
+    val constructor =
+        requireExactlyOne(
+            "NewX profile link event constructor",
+            classDefByOrNull(linkEventType)!!.methods.filter { method ->
+                method.name == "<init>" && method.parameterTypes.map(CharSequence::toString) == listOf(STRING_DESCRIPTOR)
+            },
+        ) { it.toString() }
+    extension.replaceBridge(
+        name = "createLinkEvent",
+        parameters = STRING_DESCRIPTOR,
+        returnType = OBJECT_DESCRIPTOR,
+        minLocals = 1,
+    ) { bridge ->
+        newInstance(0, linkEventType)
+        invokeDirect(constructor, 0, bridge.p0Register)
+        returnObject(0)
+    }
+
+    val handler =
+        Fingerprint(
+            returnType = "V",
+            parameters = listOf(eventType),
+            custom = { method, _ -> !AccessFlags.STATIC.isSet(method.accessFlags) && method.implementation != null },
+        ).requireSingle("profile event handler").method
+    handler.insertHook(index = 0) {
+        val handled = scratchRegister(RegisterLimit.FOUR_BIT)
+        invokeStatic(
+            methodReference("$MORE_PROFILE_INFO_DESCRIPTOR->onProfileEvent($OBJECT_DESCRIPTOR)Z"),
+            handler.p0Register + 1,
+        )
+        moveResult(handled, "Z")
+        ifEqz(handled, Target.Original)
+        returnVoid()
+    }
+}
+
+/** Gives the extension the HTTP client that X makes its signed requests with. */
+private fun hookSignedRequests() {
+    val interceptor = authorizationInterceptorFingerprint.requireSingle("X request signing").method
+    interceptor.insertHook(index = 0) {
+        invokeStatic(
+            methodReference("$MORE_PROFILE_INFO_DESCRIPTOR->onSignedRequest($CHAIN_DESCRIPTOR)V"),
+            interceptor.p0Register + 1,
+        )
+    }
+}
+
 private fun MutableClass.implementUserGetters(userToString: Method) {
     val articleCount = userToString.fieldForOutlinedToStringField("publishedArticleCount")
     if (!articleCount.type.startsWith("Ljava/lang/")) {
@@ -264,16 +323,19 @@ private fun MutableClass.implementItemFactory(itemToString: Method) {
 
     replaceBridge(
         name = "createItem",
-        parameters = "$OBJECT_DESCRIPTOR$STRING_DESCRIPTOR",
+        parameters = "$OBJECT_DESCRIPTOR$STRING_DESCRIPTOR$OBJECT_DESCRIPTOR",
         returnType = OBJECT_DESCRIPTOR,
         minLocals = 2,
     ) { bridge ->
         val icon = bridge.p0Register
+        val text = icon + 1
+        val clickEvent = icon + 2
         checkCast(icon, leadingIcon.type)
+        checkCast(clickEvent, constructorParameters.last())
         newInstance(0, itemType)
-        // No trailing icon and nothing to do on a tap.
+        // No trailing icon.
         constInt(1, 0)
-        invokeDirect(constructor, 0, icon, icon + 1, 1, 1)
+        invokeDirect(constructor, 0, icon, text, 1, clickEvent)
         returnObject(0)
     }
 
