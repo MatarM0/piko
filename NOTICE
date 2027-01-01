@@ -40,3 +40,16 @@ commit it was generated from. .github/scripts/generate_adblock_resources.mjs reg
 
 Copyright (C) 2014-present Raymond Hill
 Licensed under the GNU General Public License, version 3 or later.
+
+=============
+
+Third-party code: HushGram
+--------------------------
+
+BreakTimer.java, BreakCover.java and ScrollBreak.java under
+extensions/newx/src/main/java/app/morphe/extension/newx/scrollbreak/ are derived from the scroll break
+of HushGram (https://github.com/SysAdminDoc/HushGram, commit 74097a6cb49dbea4c3fc8810017fdd36d4cb4bf6).
+They were modified by piko: they work on X's screens instead of Instagram's.
+
+Copyright 2026 HushGram contributors
+Licensed under the GNU General Public License, version 3.
