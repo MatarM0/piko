@@ -43,6 +43,7 @@ import app.morphe.patcher.util.registersUsed
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
@@ -52,6 +53,7 @@ private const val OPEN_SCREEN_DESCRIPTOR = "$SCROLL_BREAK_PACKAGE/OpenScreen;"
 private const val NAVIGATION_BAR_BOUNDS_DESCRIPTOR = "$SCROLL_BREAK_PACKAGE/NavigationBarBounds;"
 
 private const val NAVIGATION_SCOPE = "Lcom/x/navigation/"
+private const val FLOATING_BAR_SCOPE = "Lcom/x/ui/common/glass/"
 private const val DECOMPOSE_SCOPE = "Lcom/arkivanov/decompose/"
 private const val COMPOSE_LAYOUT_SCOPE = "Landroidx/compose/ui/layout/"
 private const val COMPOSE_GEOMETRY_SCOPE = "Landroidx/compose/ui/geometry/"
@@ -105,11 +107,21 @@ private object RootStackFingerprint : Fingerprint(
         ),
 )
 
-/** Makes the modifier of a navigation bar button, in every style of the bar. */
+/** Makes the modifier of a button of the plain navigation bar or the side rail. */
 private object NavigationBarButtonFingerprint : Fingerprint(
     returnType = MODIFIER_DESCRIPTOR,
     parameters = listOf(MODIFIER_DESCRIPTOR, "Ljava/util/Map;", FUNCTION1_DESCRIPTOR, NAVIGATION_SCOPE),
     custom = { method, _ -> method.isStatic() },
+)
+
+/** Places the floating navigation bar, which another function with the same tabs draws. */
+private object FloatingBarFingerprint : Fingerprint(
+    definingClass = FLOATING_BAR_SCOPE,
+    returnType = "V",
+    custom = { method, _ ->
+        method.isStatic() && method.parameterTypes.areOfFloatingBar() &&
+            method.implementation?.instructions?.any { it.drawsFloatingBar() } == true
+    },
 )
 
 /** Compose's `LayoutCoordinates.boundsInWindow(clipBounds)`. */
@@ -193,6 +205,7 @@ val newXScrollBreakPatch =
             hookTabScreens()
             hookRootStack()
             hookNavigationBarButtons()
+            hookFloatingBar()
         }
     }
 
@@ -320,6 +333,45 @@ private fun hookNavigationBarButtons() {
             }
         }
     }
+}
+
+/** The bar's own modifier spans it at full size as well as shrunken to one button. */
+private fun hookFloatingBar() {
+    val method = matchOne("NewX floating navigation bar", FloatingBarFingerprint).method
+    val (index, call) =
+        requireExactlyOne(
+            "NewX floating navigation bar call",
+            method.instructions.withIndex().filter { (_, instruction) -> instruction.drawsFloatingBar() },
+        )
+    val parameters = call.getReference<MethodReference>()!!.parameterTypes.map(CharSequence::toString)
+    if (parameters.any { it == "J" || it == "D" }) {
+        throw PatchException("NewX floating navigation bar takes a wide argument: $parameters")
+    }
+    val modifierIndex =
+        requireExactlyOne(
+            "NewX floating navigation bar modifier",
+            parameters.indices.filter { parameters[it] == MODIFIER_DESCRIPTOR },
+        )
+    val modifier = call.registersUsed[modifierIndex]
+
+    method.insertHook(index, relocateBranchTargets = true) {
+        invokeStatic(
+            methodReference("$NAVIGATION_BAR_BOUNDS_DESCRIPTOR->trackFloatingBar($OBJECT_DESCRIPTOR)$OBJECT_DESCRIPTOR"),
+            modifier,
+        )
+        moveResult(modifier, OBJECT_DESCRIPTOR)
+        checkCast(modifier, MODIFIER_DESCRIPTOR)
+    }
+}
+
+private fun List<CharSequence>.areOfFloatingBar() =
+    any { it.toString() == LIST_DESCRIPTOR } && any { it.toString() == MODIFIER_DESCRIPTOR } &&
+        any { it.startsWith(NAVIGATION_SCOPE) }
+
+private fun Instruction.drawsFloatingBar(): Boolean {
+    val called = getReference<MethodReference>() ?: return false
+    return (opcode == Opcode.INVOKE_STATIC || opcode == Opcode.INVOKE_STATIC_RANGE) &&
+        called.definingClass.startsWith(FLOATING_BAR_SCOPE) && called.parameterTypes.areOfFloatingBar()
 }
 
 /** The constructor of Compose's `Rect` stores left, top, right and bottom in the order it takes them. */

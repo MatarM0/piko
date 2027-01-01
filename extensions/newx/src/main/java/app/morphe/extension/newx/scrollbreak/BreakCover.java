@@ -39,6 +39,8 @@ final class BreakCover extends FrameLayout implements ViewTreeObserver.OnPreDraw
     private static final int SOFT_TEXT = 0xFFB8C0CC;
     /** Room that a floating navigation bar has around its buttons. */
     private static final float FLOATING_BAR_PADDING_DP = 4f;
+    /** The corners of X's floating bar, which is round on both sides unless something is stacked on it. */
+    private static final float FLOATING_BAR_MAX_RADIUS_DP = 32f;
 
     private final TextView title;
     private final TextView countdown;
@@ -138,7 +140,9 @@ final class BreakCover extends FrameLayout implements ViewTreeObserver.OnPreDraw
         open = found;
         openPath.reset();
         if (found != null) {
-            float radius = found.floating() ? (found.bottom() - found.top()) / 2 : 0;
+            float radius = found.floating()
+                    ? Math.min((found.bottom() - found.top()) / 2, Theme.dpToPx(getContext(), FLOATING_BAR_MAX_RADIUS_DP))
+                    : 0;
             openPath.addRoundRect(
                     found.left(), found.top(), found.right(), found.bottom(), radius, radius, Path.Direction.CW
             );

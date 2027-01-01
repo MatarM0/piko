@@ -12,14 +12,16 @@ import app.morphe.extension.newx.settings.NewXLogger;
 import kotlin.jvm.functions.Function1;
 
 /**
- * Knows where X's navigation bar is, from where Compose places its buttons. X has a plain bar, a
- * floating one and, on wide windows, a rail at the side, and they all share the code for a button.
+ * Knows where X's navigation bar is, from where Compose places it. X has a plain bar and, on wide
+ * windows, a rail at the side, which are followed by their buttons. Its floating bar is followed as a
+ * whole, since it shrinks to the button of the open tab while the user scrolls.
  */
 public final class NavigationBarBounds {
     /** A bar whose buttons take up this much of the window's width reaches its edges. */
     private static final float FULL_WIDTH = 0.95f;
 
-    private static final Map<Object, Button> BUTTONS = new ConcurrentHashMap<>();
+    private static final Map<Object, Placed> BUTTONS = new ConcurrentHashMap<>();
+    private static final Placed FLOATING_BAR = new Placed();
 
     /** The part of the window that a break leaves open. */
     record Region(float left, float top, float right, float bottom, boolean floating) {
@@ -32,9 +34,19 @@ public final class NavigationBarBounds {
     public static Object trackButton(Object modifier, Object tab) {
         try {
             // The same callback every time, or Compose takes it for a new modifier.
-            return onPlaced(modifier, BUTTONS.computeIfAbsent(tab, ignored -> new Button()));
+            return onPlaced(modifier, BUTTONS.computeIfAbsent(tab, ignored -> new Placed()));
         } catch (RuntimeException exception) {
             NewXLogger.printException(() -> "Failed to follow a navigation bar button", exception);
+            return modifier;
+        }
+    }
+
+    /** Called with the Compose modifier of the floating navigation bar. */
+    public static Object trackFloatingBar(Object modifier) {
+        try {
+            return onPlaced(modifier, FLOATING_BAR);
+        } catch (RuntimeException exception) {
+            NewXLogger.printException(() -> "Failed to follow the floating navigation bar", exception);
             return modifier;
         }
     }
@@ -42,11 +54,16 @@ public final class NavigationBarBounds {
     /** Where the bar is in the window now, or null while X shows none. */
     @Nullable
     static Region find(int windowWidth, int windowHeight, float padding) {
+        RectF floating = FLOATING_BAR.bounds();
+        if (floating != null) {
+            return new Region(floating.left, floating.top, floating.right, floating.bottom, true);
+        }
+
         float left = Float.MAX_VALUE;
         float top = Float.MAX_VALUE;
         float right = -Float.MAX_VALUE;
         float bottom = -Float.MAX_VALUE;
-        for (Button button : BUTTONS.values()) {
+        for (Placed button : BUTTONS.values()) {
             RectF bounds = button.bounds();
             if (bounds == null) continue;
             left = Math.min(left, bounds.left);
@@ -91,8 +108,8 @@ public final class NavigationBarBounds {
         );
     }
 
-    /** Compose calls this whenever it places the button. */
-    private static final class Button implements Function1<Object, Object> {
+    /** Compose calls this whenever it places the button or bar. */
+    private static final class Placed implements Function1<Object, Object> {
         private volatile WeakReference<Object> coordinates = new WeakReference<>(null);
 
         @Override
@@ -110,7 +127,7 @@ public final class NavigationBarBounds {
                 RectF rect = new RectF(left(bounds), top(bounds), right(bounds), bottom(bounds));
                 return rect.isEmpty() ? null : rect;
             } catch (RuntimeException removed) {
-                // Compose throws for a button that is no longer on screen.
+                // Compose throws for something that is no longer on screen.
                 return null;
             }
         }
@@ -122,7 +139,7 @@ public final class NavigationBarBounds {
         return modifier;
     }
 
-    /** A Compose rectangle with the visible part of the button. */
+    /** A Compose rectangle with the visible part of a button or bar. */
     private static Object boundsInWindow(Object coordinates) {
         throw new IllegalStateException();
     }
